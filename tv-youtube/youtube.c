@@ -10,6 +10,7 @@
  * ============================================================================ */
 
 #include "tvos_sdk.h"
+#include "qrcodegen.h"
 
 #define YT_RGB(r,g,b) (((uint32_t)(uint8_t)(r)<<16)|((uint32_t)(uint8_t)(g)<<8)|(uint32_t)(uint8_t)(b))
 #define YT_MAX_VIDS 9
@@ -32,6 +33,7 @@ typedef struct {
     int               search_mode;
     char              query[64];
     int               qlen;
+    int               signed_in;
     char              status[112];
 } yt_app_t;
 
@@ -239,7 +241,14 @@ static void yt_render(const yt_app_t *app)
             sdk->draw_text_styled(sx + 18, 42, "Press '/' to search YouTube...", YT_RGB(145, 150, 175), 1, TVOS_FONT_ITALIC, 0);
         }
     }
-    sdk->draw_text_styled(sw - 270, 42, "Esc: Back to TV-OS", YT_RGB(185, 190, 210), 1, TVOS_FONT_REGULAR, 0);
+    /* Sign-In Status Pill + Exit Hint */
+    int lx = sw - 392;
+    sdk->fill_rrect_aa(lx, 32, 114, 36, 18,
+                       app->signed_in ? YT_RGB(26, 158, 94) : YT_RGB(210, 120, 26),
+                       app->signed_in ? YT_RGB(16, 110, 64) : YT_RGB(155, 82, 16));
+    sdk->draw_text_styled(lx + 14, 42, app->signed_in ? "Signed In" : "L: Sign In",
+                          YT_RGB(255, 255, 255), 1, TVOS_FONT_BOLD, 0);
+    sdk->draw_text_styled(sw - 266, 42, "Esc: Back to TV-OS", YT_RGB(185, 190, 210), 1, TVOS_FONT_REGULAR, 0);
 
     /* 3x3 Video Card Grid */
     int gx = 36, gy = 104, gap = 24;
@@ -439,6 +448,225 @@ static void yt_unescape_url(char *s)
     *w = '\0';
 }
 
+/* ---- OAuth 2.0 TV Device Flow + Scannable QR Code Sign-In ---------------- */
+
+static char s_oauth_client_id[160] = "";
+static char s_oauth_client_secret[128] = "";
+static char s_oauth_access_token[512] = "";
+static char s_oauth_refresh_token[256] = "";
+
+static int yt_parse_kv(const char *buf, const char *key, char *out, int max_n)
+{
+    const char *p = yt_strstr(buf, key);
+    if (!p) return 0;
+    p += yt_strlen(key);
+    int i = 0;
+    while (p[i] && p[i] != '\n' && p[i] != '\r' && i < max_n - 1) {
+        out[i] = p[i]; i++;
+    }
+    out[i] = '\0';
+    return i > 0;
+}
+
+static int yt_load_oauth_client(const tvos_sdk_t *sdk)
+{
+    if (s_oauth_client_id[0] && s_oauth_client_secret[0]) return 1;
+    if (sdk->version < 4 || !sdk->read_file) return 0;
+    char buf[512];
+    int n = sdk->read_file("/mnt/sdcard/youtube_oauth.txt", buf, sizeof(buf) - 1);
+    if (n <= 0) n = sdk->read_file("/etc/youtube_oauth.txt", buf, sizeof(buf) - 1);
+    if (n <= 0) return 0;
+    buf[n] = '\0';
+    yt_parse_kv(buf, "client_id=", s_oauth_client_id, sizeof(s_oauth_client_id));
+    yt_parse_kv(buf, "client_secret=", s_oauth_client_secret, sizeof(s_oauth_client_secret));
+    return (s_oauth_client_id[0] && s_oauth_client_secret[0]);
+}
+
+static void yt_save_tokens(const tvos_sdk_t *sdk)
+{
+    if (sdk->version < 4 || !sdk->write_file) return;
+    char buf[900];
+    yt_strncpy(buf, "access_token=", sizeof(buf));
+    yt_strcat(buf, s_oauth_access_token, sizeof(buf));
+    yt_strcat(buf, "\nrefresh_token=", sizeof(buf));
+    yt_strcat(buf, s_oauth_refresh_token, sizeof(buf));
+    yt_strcat(buf, "\n", sizeof(buf));
+    sdk->write_file("/etc/youtube_token.cfg", buf, yt_strlen(buf));
+}
+
+static void yt_load_saved_tokens(yt_app_t *app)
+{
+    const tvos_sdk_t *sdk = app->sdk;
+    if (sdk->version < 4 || !sdk->read_file || !sdk->set_auth_bearer) return;
+    char buf[900];
+    int n = sdk->read_file("/etc/youtube_token.cfg", buf, sizeof(buf) - 1);
+    if (n <= 0) return;
+    buf[n] = '\0';
+    yt_parse_kv(buf, "access_token=", s_oauth_access_token, sizeof(s_oauth_access_token));
+    yt_parse_kv(buf, "refresh_token=", s_oauth_refresh_token, sizeof(s_oauth_refresh_token));
+
+    /* Refresh access token if refresh_token + client credentials exist */
+    if (s_oauth_refresh_token[0] && yt_load_oauth_client(sdk) && sdk->net_is_up()) {
+        char body[640], resp[2048];
+        yt_strncpy(body, "client_id=", sizeof(body));
+        yt_strcat(body, s_oauth_client_id, sizeof(body));
+        yt_strcat(body, "&client_secret=", sizeof(body));
+        yt_strcat(body, s_oauth_client_secret, sizeof(body));
+        yt_strcat(body, "&refresh_token=", sizeof(body));
+        yt_strcat(body, s_oauth_refresh_token, sizeof(body));
+        yt_strcat(body, "&grant_type=refresh_token", sizeof(body));
+        int st = 0;
+        int rn = sdk->https_post("oauth2.googleapis.com", "/token", body, yt_strlen(body), resp, sizeof(resp) - 1, &st);
+        if (rn > 20 && st == 200) {
+            resp[rn] = '\0';
+            char new_tok[512];
+            if (json_extract_after(resp, "\"access_token\"", new_tok, sizeof(new_tok))) {
+                yt_strncpy(s_oauth_access_token, new_tok, sizeof(s_oauth_access_token));
+                yt_save_tokens(sdk);
+            }
+        }
+    }
+
+    if (s_oauth_access_token[0]) {
+        sdk->set_auth_bearer(s_oauth_access_token);
+        app->signed_in = 1;
+    }
+}
+
+static void yt_draw_qr(const tvos_sdk_t *sdk, const char *text, int x, int y, int scale)
+{
+    uint8_t qr[qrcodegen_BUFFER_LEN_MAX];
+    uint8_t tmp[qrcodegen_BUFFER_LEN_MAX];
+    if (!qrcodegen_encodeText(text, tmp, qr, qrcodegen_Ecc_MEDIUM,
+                              qrcodegen_VERSION_MIN, qrcodegen_VERSION_MAX,
+                              qrcodegen_Mask_AUTO, true)) return;
+
+    int sz = qrcodegen_getSize(qr);
+    int quiet = 3;
+    int box_w = (sz + quiet * 2) * scale;
+    sdk->fill_rrect_aa(x - 10, y - 10, box_w + 20, box_w + 20, 18, YT_RGB(255, 255, 255), YT_RGB(245, 245, 250));
+
+    for (int r = 0; r < sz; r++) {
+        for (int c = 0; c < sz; c++) {
+            if (qrcodegen_getModule(qr, c, r)) {
+                sdk->fill_rect(x + (c + quiet) * scale, y + (r + quiet) * scale,
+                               scale, scale, YT_RGB(12, 12, 18));
+            }
+        }
+    }
+}
+
+static void yt_oauth_signin_modal(yt_app_t *app)
+{
+    const tvos_sdk_t *sdk = app->sdk;
+    int sw = sdk->width(), sh = sdk->height();
+
+    if (!yt_load_oauth_client(sdk)) {
+        sdk->fill_rect(0, 0, sw, sh, YT_RGB(12, 12, 18));
+        sdk->fill_rrect_aa(120, 140, sw - 240, sh - 280, 24, YT_RGB(26, 26, 38), YT_RGB(18, 18, 28));
+        sdk->draw_rrect_border_aa(120, 140, sw - 240, sh - 280, 24, 2, YT_RGB(245, 42, 52), 1);
+        yt_draw_logo(sdk, 168, 184, 72, 50);
+        sdk->draw_text_styled(260, 194, "YouTube TV Sign-In Setup", YT_RGB(255, 255, 255), 2, TVOS_FONT_BOLD, 1);
+        sdk->draw_text_styled(168, 274, "One-time setup to enable QR Code Phone Sign-In:", YT_RGB(130, 220, 255), 1, TVOS_FONT_BOLD, 0);
+        sdk->draw_text_styled(168, 314, "1. In Google Cloud Console, create an OAuth Client ID (Type: TVs & Limited Input devices).", YT_RGB(220, 225, 240), 1, TVOS_FONT_REGULAR, 0);
+        sdk->draw_text_styled(168, 348, "2. Create F:\\youtube_oauth.txt on your SD card with two lines:", YT_RGB(220, 225, 240), 1, TVOS_FONT_REGULAR, 0);
+        sdk->fill_rrect_aa(168, 384, sw - 336, 84, 12, YT_RGB(14, 14, 22), YT_RGB(10, 10, 16));
+        sdk->draw_text_styled(190, 400, "client_id=YOUR_CLIENT_ID.apps.googleusercontent.com", YT_RGB(110, 245, 165), 1, TVOS_FONT_BOLD, 0);
+        sdk->draw_text_styled(190, 430, "client_secret=YOUR_CLIENT_SECRET", YT_RGB(110, 245, 165), 1, TVOS_FONT_BOLD, 0);
+        sdk->draw_text_styled(168, 496, "3. Press L again to scan the QR code with your phone!", YT_RGB(220, 225, 240), 1, TVOS_FONT_REGULAR, 0);
+        sdk->draw_text_styled(168, sh - 196, "Press Esc / Backspace to return", YT_RGB(255, 130, 130), 1, TVOS_FONT_UNDERLINE, 0);
+        sdk->flip();
+
+        for (;;) {
+            sdk->yield();
+            char k = sdk->keyboard_poll();
+            if ((uint8_t)k == TVOS_KEY_ESC || k == TVOS_KEY_BACKSPACE || k == 'q') return;
+            sdk->delay_ms(10);
+        }
+    }
+
+    /* Request device_code + user_code from Google OAuth 2.0 Device endpoint */
+    char body[384], resp[2048];
+    yt_strncpy(body, "client_id=", sizeof(body));
+    yt_strcat(body, s_oauth_client_id, sizeof(body));
+    yt_strcat(body, "&scope=https://www.googleapis.com/auth/youtube.readonly", sizeof(body));
+
+    int st = 0;
+    int n = sdk->https_post("oauth2.googleapis.com", "/device/code", body, yt_strlen(body), resp, sizeof(resp) - 1, &st);
+    char dev_code[256] = "", user_code[32] = "";
+    if (n > 20 && st == 200) {
+        resp[n] = '\0';
+        json_extract_after(resp, "\"device_code\"", dev_code, sizeof(dev_code));
+        json_extract_after(resp, "\"user_code\"", user_code, sizeof(user_code));
+    }
+
+    if (!dev_code[0] || !user_code[0]) {
+        yt_strncpy(app->status, "OAuth device code request failed - check youtube_oauth.txt", sizeof(app->status));
+        return;
+    }
+
+    char qr_url[128];
+    yt_strncpy(qr_url, "https://www.google.com/device?user_code=", sizeof(qr_url));
+    yt_strcat(qr_url, user_code, sizeof(qr_url));
+
+    /* Render Roku-style QR Code Sign-In Screen */
+    sdk->fill_rect(0, 0, sw, sh, YT_RGB(12, 12, 18));
+    sdk->fill_rrect_aa(110, 110, sw - 220, sh - 220, 26, YT_RGB(26, 26, 38), YT_RGB(18, 18, 28));
+    sdk->draw_rrect_border_aa(110, 110, sw - 220, sh - 220, 26, 2, YT_RGB(245, 42, 52), 1);
+
+    yt_draw_qr(sdk, qr_url, 185, 225, 9);
+
+    int rx = 580;
+    yt_draw_logo(sdk, rx, 190, 72, 50);
+    sdk->draw_text_styled(rx + 90, 200, "Sign in with your Phone", YT_RGB(255, 255, 255), 2, TVOS_FONT_BOLD, 1);
+    sdk->draw_text_styled(rx, 276, "1. Point your phone camera at the QR code on the left", YT_RGB(215, 220, 238), 1, TVOS_FONT_REGULAR, 0);
+    sdk->draw_text_styled(rx, 310, "2. Tap the link to open Google / YouTube on your phone", YT_RGB(215, 220, 238), 1, TVOS_FONT_REGULAR, 0);
+    sdk->draw_text_styled(rx, 344, "3. Or go to google.com/device and enter this code:", YT_RGB(215, 220, 238), 1, TVOS_FONT_REGULAR, 0);
+
+    sdk->fill_rrect_aa(rx, 388, 340, 74, 16, YT_RGB(14, 14, 24), YT_RGB(10, 10, 18));
+    sdk->draw_rrect_border_aa(rx, 388, 340, 74, 16, 2, YT_RGB(115, 225, 255), 1);
+    sdk->draw_text_styled(rx + 46, 408, user_code, YT_RGB(255, 255, 255), 2, TVOS_FONT_BOLD, 1);
+
+    sdk->draw_text_styled(rx, 492, "Waiting for approval on your phone...", YT_RGB(120, 235, 175), 1, TVOS_FONT_ITALIC, 0);
+    sdk->draw_text_styled(rx, 532, "Press Esc to cancel", YT_RGB(255, 130, 130), 1, TVOS_FONT_UNDERLINE, 0);
+    sdk->flip();
+
+    /* Poll Google OAuth token endpoint every 5 seconds until approved or Esc */
+    uint32_t next_poll = sdk->ticks_ms() + 5000u;
+    for (;;) {
+        sdk->yield();
+        char k = sdk->keyboard_poll();
+        if ((uint8_t)k == TVOS_KEY_ESC || k == TVOS_KEY_BACKSPACE) return;
+
+        if (sdk->ticks_ms() >= next_poll) {
+            next_poll = sdk->ticks_ms() + 5000u;
+            char pbody[768];
+            yt_strncpy(pbody, "client_id=", sizeof(pbody));
+            yt_strcat(pbody, s_oauth_client_id, sizeof(pbody));
+            yt_strcat(pbody, "&client_secret=", sizeof(pbody));
+            yt_strcat(pbody, s_oauth_client_secret, sizeof(pbody));
+            yt_strcat(pbody, "&device_code=", sizeof(pbody));
+            yt_strcat(pbody, dev_code, sizeof(pbody));
+            yt_strcat(pbody, "&grant_type=urn:ietf:params:oauth:grant-type:device_code", sizeof(pbody));
+
+            int pst = 0;
+            int pn = sdk->https_post("oauth2.googleapis.com", "/token", pbody, yt_strlen(pbody), resp, sizeof(resp) - 1, &pst);
+            if (pn > 20 && pst == 200) {
+                resp[pn] = '\0';
+                if (json_extract_after(resp, "\"access_token\"", s_oauth_access_token, sizeof(s_oauth_access_token))) {
+                    json_extract_after(resp, "\"refresh_token\"", s_oauth_refresh_token, sizeof(s_oauth_refresh_token));
+                    yt_save_tokens(sdk);
+                    if (sdk->set_auth_bearer) sdk->set_auth_bearer(s_oauth_access_token);
+                    app->signed_in = 1;
+                    yt_strncpy(app->status, "Signed in to YouTube! Ready to stream videos.", sizeof(app->status));
+                    return;
+                }
+            }
+        }
+        sdk->delay_ms(20);
+    }
+}
+
 /* Cached YouTube visitorData token for ANDROID_VR player calls */
 static char s_visitor_data[64] = "";
 
@@ -596,8 +824,10 @@ int tvos_app_main(const tvos_sdk_t *sdk)
     app.search_mode = 0;
     app.query[0] = '\0';
     app.qlen = 0;
+    app.signed_in = 0;
     yt_strncpy(app.status, "Connecting to YouTube...", sizeof(app.status));
 
+    yt_load_saved_tokens(&app);
     yt_fetch_feed(&app);
 
     int dirty = 0;
@@ -632,6 +862,7 @@ int tvos_app_main(const tvos_sdk_t *sdk)
                 yt_fetch_feed(&app);
                 app.sel = 0;
             } else if (k == '/' || k == 'f' || k == 'F') { app.search_mode = 1; dirty = 1; }
+            else if (k == 'l' || k == 'L') { yt_oauth_signin_modal(&app); dirty = 1; }
             else if (k == 'r' || k == 'R') { yt_fetch_feed(&app); app.sel = 0; }
             else if (uk == TVOS_KEY_RIGHT || k == 'd') { if (app.sel + 1 < app.vid_cnt) { app.sel++; dirty = 1; } }
             else if (uk == TVOS_KEY_LEFT  || k == 'a') { if (app.sel > 0) { app.sel--; dirty = 1; } }

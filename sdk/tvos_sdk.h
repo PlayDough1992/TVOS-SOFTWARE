@@ -7,7 +7,7 @@
 #include <stdint.h>
 #include <stddef.h>
 
-#define TVOS_SDK_VERSION 3
+#define TVOS_SDK_VERSION 4
 
 /* Key codes matching TV-OS keyboard/remote/D-pad */
 #define TVOS_KEY_UP        0x11
@@ -71,6 +71,11 @@ typedef struct tvos_sdk {
     /* SDK v3 Extensions: Streaming MP4 + H.264 Video Playback */
     int       (*play_mp4_https)(const char *host, const char *path, const char *title);
     int       (*play_mp4_file)(const char *vfs_path, const char *title);
+
+    /* SDK v4 Extensions: OAuth Bearer Header & Persistent App Config I/O */
+    void      (*set_auth_bearer)(const char *token);
+    int       (*read_file)(const char *path, void *buf, int max_len);
+    int       (*write_file)(const char *path, const void *buf, int len);
 } tvos_sdk_t;
 
 typedef int (*tvos_app_entry_t)(const tvos_sdk_t *sdk);
