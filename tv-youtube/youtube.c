@@ -112,6 +112,11 @@ static const char *json_extract_after(const char *p, const char *key, char *out,
     int i = 0;
     while (*k && *k != '"' && i < max_n - 1) {
         if (*k == '\\' && k[1]) {
+            if (k[1] == 'u' && k[2] == '0' && k[3] == '0' && k[4] == '2' && k[5] == '6') {
+                out[i++] = '&';
+                k += 6;
+                continue;
+            }
             k++;
             if (*k == 'n' || *k == 'r' || *k == 't') out[i++] = ' ';
             else out[i++] = *k;
@@ -477,6 +482,9 @@ static void yt_watch_modal(const yt_app_t *app, const yt_video_t *v)
     sdk->draw_text_styled(84, py + ph + 66, "Resolving YouTube H.264 MP4 stream...", YT_RGB(120, 220, 255), 1, TVOS_FONT_ITALIC, 0);
     sdk->flip();
 
+    char diag[96];
+    yt_strncpy(diag, "Stream unavailable - press Esc / Back to return", sizeof(diag));
+
     /* Resolve direct progressive MP4 (or adaptive H.264 fallback) via ANDROID_VR + visitorData */
     if (sdk->version >= 3 && sdk->play_mp4_https) {
         yt_ensure_visitor_data(sdk);
@@ -496,9 +504,10 @@ static void yt_watch_modal(const yt_app_t *app, const yt_video_t *v)
             int st = 0;
             int n = sdk->https_post("www.youtube.com", "/youtubei/v1/player",
                                     body, yt_strlen(body), pbuf, 262143, &st);
-            if (n > 128) {
+            if (n <= 128) {
+                yt_strncpy(diag, "Player API returned no data - press Esc to return", sizeof(diag));
+            } else {
                 pbuf[n] = '\0';
-                /* 1. Try progressive formats[] (itag=18) first; 2. Fallback to adaptiveFormats[] avc1 */
                 const char *src_sec = yt_strstr(pbuf, "\"formats\"");
                 char *url = (char *)sdk->kmalloc(2048);
                 int got_url = 0;
@@ -522,7 +531,9 @@ static void yt_watch_modal(const yt_app_t *app, const yt_video_t *v)
                         af = u_pos + 6;
                     }
                 }
-                if (url && got_url) {
+                if (!got_url) {
+                    yt_strncpy(diag, "No direct MP4 URL in player JSON - press Esc to return", sizeof(diag));
+                } else if (url) {
                     yt_unescape_url(url);
                     const char *hs = yt_strstr(url, "https://");
                     if (hs) {
@@ -538,6 +549,10 @@ static void yt_watch_modal(const yt_app_t *app, const yt_video_t *v)
                                 sdk->kfree(url);
                                 sdk->kfree(pbuf);
                                 if (prc == 0) return;
+                                if (prc == -3) yt_strncpy(diag, "Stream Range GET failed (403/TLS) - press Esc", sizeof(diag));
+                                else if (prc == -10) yt_strncpy(diag, "MP4 demux failed (moov/format) - press Esc", sizeof(diag));
+                                else if (prc == -11) yt_strncpy(diag, "No H.264 track in MP4 - press Esc", sizeof(diag));
+                                else yt_strncpy(diag, "H.264 decoder init/playback error - press Esc", sizeof(diag));
                                 goto fallback_preview;
                             }
                         }
@@ -551,7 +566,7 @@ static void yt_watch_modal(const yt_app_t *app, const yt_video_t *v)
 
 fallback_preview:
     sdk->fill_rrect_aa(80, py + ph + 62, sw - 160, 62, 10, YT_RGB(24, 24, 34), YT_RGB(20, 20, 28));
-    sdk->draw_text_styled(84, py + ph + 66, "Stream unavailable for this video - press Esc / Back to return", YT_RGB(255, 130, 130), 1, TVOS_FONT_ITALIC, 0);
+    sdk->draw_text_styled(84, py + ph + 66, diag, YT_RGB(255, 130, 130), 1, TVOS_FONT_ITALIC, 0);
     sdk->flip();
 
     uint8_t pb = sdk->mouse_buttons();
