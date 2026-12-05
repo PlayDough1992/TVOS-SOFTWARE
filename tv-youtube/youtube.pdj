@@ -1,7 +1,7 @@
 name=tv-youtube
 display_name=YouTube
-version=1.0.2
+version=1.1.0
 creator=PlayDough1992
 binary=youtube.pda
 category=Streaming
-description=Direct YouTube TV client: sharp HQ thumbnails, live feeds & search
+description=Fast YouTube TV: Keep-Alive HQ thumbnails, working search & smooth AA UI

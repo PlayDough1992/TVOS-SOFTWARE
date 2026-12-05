@@ -1,21 +1,13 @@
 #pragma once
 
 /* ============================================================================
- * TV-OS ARM32  —  Native App SDK ABI (v1)
- * ============================================================================
- * Every downloadable TV-OS app (.pda compiled as ARM32 ET_DYN ELF) exports:
- *
- *     int tvos_app_main(const tvos_sdk_t *sdk);
- *
- * TV-OS passes this function table at launch, giving standalone apps full
- * access to 1080p anti-aliased rendering, input, HTTPS/TLS, and image
- * decoding without baking any app code into the OS kernel.
+ * TV-OS ARM32  —  Native App SDK ABI (v2)
  * ============================================================================ */
 
 #include <stdint.h>
 #include <stddef.h>
 
-#define TVOS_SDK_VERSION 1
+#define TVOS_SDK_VERSION 2
 
 /* Key codes matching TV-OS keyboard/remote/D-pad */
 #define TVOS_KEY_UP        0x11
@@ -25,6 +17,14 @@
 #define TVOS_KEY_ENTER     0x0A
 #define TVOS_KEY_BACKSPACE 0x08
 #define TVOS_KEY_ESC       0x1B
+
+/* Smooth Anti-Aliased Font Style Flags */
+#define TVOS_FONT_REGULAR   0
+#define TVOS_FONT_BOLD      1
+#define TVOS_FONT_ITALIC    2
+#define TVOS_FONT_UNDERLINE 4
+
+typedef void (*tvos_batch_cb_t)(int index, const uint8_t *data, int len, int status, void *ud);
 
 typedef struct tvos_sdk {
     uint32_t version;
@@ -59,6 +59,14 @@ typedef struct tvos_sdk {
     /* Memory */
     void     *(*kmalloc)(size_t sz);
     void      (*kfree)(void *ptr);
+
+    /* SDK v2 Extensions: Styled Anti-Aliased Fonts, AA Triangles, POST & Keep-Alive Batch */
+    void      (*draw_text_styled)(int x, int y, const char *s, uint32_t fg, int scale, int style, int shadow);
+    void      (*fill_triangle_aa)(int x0, int y0, int x1, int y1, int x2, int y2, uint32_t col);
+    int       (*https_post)(const char *host, const char *path, const char *body, int body_len,
+                            char *buf, int buf_size, int *out_status);
+    int       (*https_batch_get)(const char *host, const char **paths, int count,
+                                 tvos_batch_cb_t cb, void *ud);
 } tvos_sdk_t;
 
 typedef int (*tvos_app_entry_t)(const tvos_sdk_t *sdk);

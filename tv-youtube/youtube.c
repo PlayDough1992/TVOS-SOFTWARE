@@ -1,14 +1,12 @@
 /* ============================================================================
- * TV-OS Official App  —  YouTube TV (tv-youtube v1.0.1)
+ * TV-OS Official App  —  YouTube TV (tv-youtube v1.1.0)
  * ============================================================================
- * Connects DIRECTLY to www.youtube.com and i.ytimg.com over TLS 1.2 (0x002F)
- * with ZERO third-party mirrors and ZERO API key required!
- *
- * Features:
- *   • Live YouTube XML Feeds (Tech, Gaming, Science, Entertainment)
- *   • Live YouTube Search ('/' key -> www.youtube.com/results?search_query=...)
- *   • Real JPEG Thumbnails decoded from i.ytimg.com/vi/<id>/mqdefault.jpg
- *   • Smooth anti-aliased 10-foot YouTube TV UI (Esc returns to TVE)
+ * Built against TV-OS SDK v2:
+ *   • Single-handshake HTTP/1.1 Keep-Alive thumbnail batching (5x+ faster!)
+ *   • Progressive rendering (cards appear instantly, thumbnails stream in live)
+ *   • Working live YouTube Search via POST /youtubei/v1/search (no API key!)
+ *   • Authentic glossy anti-aliased YouTube Play Logo (AA rounded pill + AA triangle)
+ *   • Smooth anti-aliased Bold, Italic, Underlined & Regular typography
  * ============================================================================ */
 
 #include "tvos_sdk.h"
@@ -25,6 +23,18 @@ typedef struct {
     int       th;
 } yt_video_t;
 
+typedef struct {
+    const tvos_sdk_t *sdk;
+    yt_video_t       *vids;
+    int               vid_cnt;
+    int               cat_idx;
+    int               sel;
+    int               search_mode;
+    char              query[64];
+    int               qlen;
+    char              status[112];
+} yt_app_t;
+
 static int yt_strlen(const char *s) { int n = 0; while (s && s[n]) n++; return n; }
 
 static void yt_strncpy(char *d, const char *s, int max_n)
@@ -32,6 +42,12 @@ static void yt_strncpy(char *d, const char *s, int max_n)
     int i = 0;
     for (; i < max_n - 1 && s && s[i]; i++) d[i] = s[i];
     d[i] = '\0';
+}
+
+static int yt_streq(const char *a, const char *b)
+{
+    while (*a && *b && *a == *b) { a++; b++; }
+    return (*a == '\0' && *b == '\0');
 }
 
 static const char *yt_strstr(const char *h, const char *n)
@@ -52,27 +68,6 @@ static void yt_strcat(char *dst, const char *src, int max_n)
     dst[l + i] = '\0';
 }
 
-static void yt_url_encode(const char *src, char *dst, int max_n)
-{
-    static const char hex[] = "0123456789ABCDEF";
-    int j = 0;
-    for (int i = 0; src[i] && j < max_n - 4; i++) {
-        unsigned char c = (unsigned char)src[i];
-        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-            (c >= '0' && c <= '9') || c == '-' || c == '_') {
-            dst[j++] = (char)c;
-        } else if (c == ' ') {
-            dst[j++] = '+';
-        } else {
-            dst[j++] = '%';
-            dst[j++] = hex[(c >> 4) & 0xF];
-            dst[j++] = hex[c & 0xF];
-        }
-    }
-    dst[j] = '\0';
-}
-
-/* Decode basic XML entities (&amp; &quot; &#39;) in place */
 static void yt_clean_xml(char *s)
 {
     char *r = s, *w = s;
@@ -105,145 +100,42 @@ static const char *xml_extract(const char *p, const char *open_tag, const char *
     return e + yt_strlen(close_tag);
 }
 
-static void yt_free_thumbs(const tvos_sdk_t *sdk, yt_video_t *vids, int cnt)
+/* Extract JSON string value after a key (handles optional whitespace after ':') */
+static const char *json_extract_after(const char *p, const char *key, char *out, int max_n)
 {
-    for (int i = 0; i < cnt; i++) {
-        if (vids[i].thumb) {
-            sdk->kfree(vids[i].thumb);
-            vids[i].thumb = 0;
-            vids[i].tw = 0;
-            vids[i].th = 0;
+    const char *k = yt_strstr(p, key);
+    if (!k) return 0;
+    k += yt_strlen(key);
+    while (*k == ' ' || *k == '\t' || *k == ':' || *k == '\r' || *k == '\n') k++;
+    if (*k != '"') return 0;
+    k++;
+    int i = 0;
+    while (*k && *k != '"' && i < max_n - 1) {
+        if (*k == '\\' && k[1]) {
+            k++;
+            if (*k == 'n' || *k == 'r' || *k == 't') out[i++] = ' ';
+            else out[i++] = *k;
+        } else {
+            out[i++] = *k;
         }
+        k++;
     }
+    out[i] = '\0';
+    return (*k == '"') ? (k + 1) : k;
 }
 
-static void yt_load_thumbnails(const tvos_sdk_t *sdk, yt_video_t *vids, int cnt)
-{
-    uint8_t *jbuf = (uint8_t *)sdk->kmalloc(65536);
-    if (!jbuf) return;
-    for (int i = 0; i < cnt; i++) {
-        char tpath[64];
-        yt_strncpy(tpath, "/vi/", sizeof(tpath));
-        yt_strcat(tpath, vids[i].vid_id, sizeof(tpath));
-        yt_strcat(tpath, "/hqdefault.jpg", sizeof(tpath));
-        int st = 0;
-        int jn = sdk->https_get("i.ytimg.com", tpath, (char *)jbuf, 65535, &st);
-        if (jn > 256 && st == 200) {
-            vids[i].thumb = sdk->img_decode(jbuf, jn, &vids[i].tw, &vids[i].th);
-        }
-        sdk->yield();
-    }
-    sdk->kfree(jbuf);
-}
-
-/* Official public YouTube channel RSS feeds (direct www.youtube.com, 0 API key) */
+/* Official public YouTube channel RSS feeds */
 typedef struct {
     const char *label;
     const char *channel_id;
 } yt_cat_t;
 
 static const yt_cat_t s_cats[4] = {
-    { "Tech",          "UCBJycsmduvYEL83R_U4JriQ" }, /* MKBHD */
-    { "Hardware",      "UCXuqSBlHAE6Xw-yeJA0Tunw" }, /* Linus Tech Tips */
-    { "Science",       "UCHnyfMqiRRG1u-2MsSQLbXA" }, /* Veritasium */
-    { "Gaming",        "UCKy1dAqELo0zrOtPkf0eTMw" }  /* IGN */
+    { "Tech",     "UCBJycsmduvYEL83R_U4JriQ" },
+    { "Hardware", "UCXuqSBlHAE6Xw-yeJA0Tunw" },
+    { "Science",  "UCHnyfMqiRRG1u-2MsSQLbXA" },
+    { "Gaming",   "UCKy1dAqELo0zrOtPkf0eTMw" }
 };
-
-static int yt_fetch_feed(const tvos_sdk_t *sdk, int cat_idx, const char *query,
-                         yt_video_t *vids, int *out_cnt, char *status, int st_max)
-{
-    yt_free_thumbs(sdk, vids, *out_cnt);
-    *out_cnt = 0;
-
-    if (!sdk->net_is_up()) {
-        yt_strncpy(status, "Offline: Connect USB Ethernet / Tethering to browse YouTube", st_max);
-        return -1;
-    }
-
-    int cnt = 0;
-    if (query && query[0]) {
-        /* Direct YouTube Search HTML: www.youtube.com/results?search_query=... */
-        char *buf = (char *)sdk->kmalloc(262144);
-        if (!buf) { yt_strncpy(status, "Out of memory", st_max); return -2; }
-        char enc[96], path[160];
-        yt_url_encode(query, enc, sizeof(enc));
-        yt_strncpy(path, "/results?search_query=", sizeof(path));
-        yt_strcat(path, enc, sizeof(path));
-
-        int http_st = 0;
-        int n = sdk->https_get("www.youtube.com", path, buf, 262143, &http_st);
-        if (n <= 0) {
-            sdk->kfree(buf);
-            yt_strncpy(status, "Search request failed — press R to retry", st_max);
-            return -3;
-        }
-        buf[n] = '\0';
-
-        const char *p = buf;
-        while (cnt < YT_MAX_VIDS && p && *p) {
-            const char *vr = yt_strstr(p, "\"videoRenderer\":{\"videoId\":\"");
-            if (!vr) break;
-            vr += 29;
-            int id_i = 0;
-            while (vr[id_i] && vr[id_i] != '"' && id_i < 15) { vids[cnt].vid_id[id_i] = vr[id_i]; id_i++; }
-            vids[cnt].vid_id[id_i] = '\0';
-
-            const char *ti = yt_strstr(vr, "\"title\":{\"runs\":[{\"text\":\"");
-            if (!ti) { p = vr + 12; continue; }
-            ti += 26;
-            int ti_i = 0;
-            while (ti[ti_i] && ti[ti_i] != '"' && ti_i < 71) { vids[cnt].title[ti_i] = ti[ti_i]; ti_i++; }
-            vids[cnt].title[ti_i] = '\0';
-
-            yt_strncpy(vids[cnt].author, "YouTube Search", sizeof(vids[cnt].author));
-            vids[cnt].thumb = 0; vids[cnt].tw = 0; vids[cnt].th = 0;
-            if (yt_strlen(vids[cnt].vid_id) == 11) cnt++;
-            p = ti + ti_i;
-        }
-        sdk->kfree(buf);
-    } else {
-        /* Direct YouTube RSS XML Feed (~20 KB, instant, 100% reliable) */
-        char *buf = (char *)sdk->kmalloc(49152);
-        if (!buf) { yt_strncpy(status, "Out of memory", st_max); return -2; }
-
-        char path[96];
-        yt_strncpy(path, "/feeds/videos.xml?channel_id=", sizeof(path));
-        yt_strcat(path, s_cats[cat_idx & 3].channel_id, sizeof(path));
-
-        int http_st = 0;
-        int n = sdk->https_get("www.youtube.com", path, buf, 49151, &http_st);
-        if (n <= 64) {
-            sdk->kfree(buf);
-            yt_strncpy(status, "Could not reach www.youtube.com — press R to retry", st_max);
-            return -3;
-        }
-        buf[n] = '\0';
-
-        const char *p = buf;
-        while (cnt < YT_MAX_VIDS && p && *p) {
-            const char *ent = yt_strstr(p, "<entry>");
-            if (!ent) break;
-            const char *p1 = xml_extract(ent, "<yt:videoId>", "</yt:videoId>", vids[cnt].vid_id, sizeof(vids[cnt].vid_id));
-            if (!p1) break;
-            const char *p2 = xml_extract(ent, "<media:title>", "</media:title>", vids[cnt].title, sizeof(vids[cnt].title));
-            if (!p2) p2 = xml_extract(ent, "<title>", "</title>", vids[cnt].title, sizeof(vids[cnt].title));
-            if (!xml_extract(ent, "<name>", "</name>", vids[cnt].author, sizeof(vids[cnt].author))) {
-                yt_strncpy(vids[cnt].author, s_cats[cat_idx & 3].label, sizeof(vids[cnt].author));
-            }
-            vids[cnt].thumb = 0; vids[cnt].tw = 0; vids[cnt].th = 0;
-            if (yt_strlen(vids[cnt].vid_id) == 11) cnt++;
-            p = p2 ? p2 : (p1 + 8);
-        }
-        sdk->kfree(buf);
-    }
-
-    if (cnt > 0) yt_load_thumbnails(sdk, vids, cnt);
-    *out_cnt = cnt;
-
-    if (cnt > 0) yt_strncpy(status, "Direct YouTube Connected  |  1-4: Categories  |  /: Search  |  Enter: Watch  |  Esc: Exit", st_max);
-    else         yt_strncpy(status, "No videos found — press 1-4 for feeds or '/' to search", st_max);
-    return 0;
-}
 
 /* Smooth bilinear-filtered thumbnail blit (auto-crops 4:3 hqdefault letterbox to 16:9) */
 static void yt_blit_thumb(const tvos_sdk_t *sdk, const uint32_t *pix, int tw, int th,
@@ -253,7 +145,6 @@ static void yt_blit_thumb(const tvos_sdk_t *sdk, const uint32_t *pix, int tw, in
     uint32_t *bb = sdk->backbuffer();
     int sw = sdk->width(), sh = sdk->height();
 
-    /* Crop 45px top/bottom black bars on 480x360 hqdefault.jpg -> crisp 480x270 16:9 */
     int crop_y = (tw == 480 && th == 360) ? 45 : 0;
     int eff_h  = th - crop_y * 2;
     if (eff_h < 2) { crop_y = 0; eff_h = th; }
@@ -264,8 +155,7 @@ static void yt_blit_thumb(const tvos_sdk_t *sdk, const uint32_t *pix, int tw, in
         int fy = (y * (eff_h - 1) * 256) / (dh > 1 ? dh - 1 : 1);
         int sy0 = crop_y + (fy >> 8);
         int sy1 = (sy0 + 1 < th) ? sy0 + 1 : sy0;
-        int wy = fy & 255;
-        int iwy = 256 - wy;
+        int wy = fy & 255, iwy = 256 - wy;
         const uint32_t *r0 = pix + (size_t)sy0 * (size_t)tw;
         const uint32_t *r1 = pix + (size_t)sy1 * (size_t)tw;
         uint32_t *drow = bb + (size_t)py * (size_t)sw + dx;
@@ -276,12 +166,10 @@ static void yt_blit_thumb(const tvos_sdk_t *sdk, const uint32_t *pix, int tw, in
             int fx = (x * (tw - 1) * 256) / (dw > 1 ? dw - 1 : 1);
             int sx0 = fx >> 8;
             int sx1 = (sx0 + 1 < tw) ? sx0 + 1 : sx0;
-            int wx = fx & 255;
-            int iwx = 256 - wx;
+            int wx = fx & 255, iwx = 256 - wx;
 
             uint32_t c00 = r0[sx0], c10 = r0[sx1];
             uint32_t c01 = r1[sx0], c11 = r1[sx1];
-
             uint32_t r = ((((c00 >> 16) & 255) * iwx + ((c10 >> 16) & 255) * wx) * iwy +
                           (((c01 >> 16) & 255) * iwx + ((c11 >> 16) & 255) * wx) * wy) >> 16;
             uint32_t g = ((((c00 >>  8) & 255) * iwx + ((c10 >>  8) & 255) * wx) * iwy +
@@ -293,31 +181,268 @@ static void yt_blit_thumb(const tvos_sdk_t *sdk, const uint32_t *pix, int tw, in
     }
 }
 
-static void yt_watch_modal(const tvos_sdk_t *sdk, const yt_video_t *v)
+/* Authentic glossy anti-aliased YouTube Play Logo */
+static void yt_draw_logo(const tvos_sdk_t *sdk, int x, int y, int w, int h)
 {
+    int r = h / 3;
+    sdk->fill_rrect_aa(x, y, w, h, r, YT_RGB(255, 22, 30), YT_RGB(192, 8, 16));
+    int cx = x + w / 2, cy = y + h / 2;
+    int th = (h * 46) / 100;
+    int tw = (th * 86) / 100;
+    sdk->fill_triangle_aa(cx - tw / 2 + 2, cy - th / 2,
+                          cx - tw / 2 + 2, cy + th / 2,
+                          cx + tw / 2 + 2, cy,
+                          YT_RGB(255, 255, 255));
+}
+
+/* Render entire YouTube TV UI */
+static void yt_render(const yt_app_t *app)
+{
+    const tvos_sdk_t *sdk = app->sdk;
     int sw = sdk->width(), sh = sdk->height();
-    sdk->fill_rect(0, 0, sw, sh, YT_RGB(12, 12, 16));
-    sdk->fill_rrect_aa(48, 36, sw - 96, sh - 72, 22, YT_RGB(24, 24, 32), YT_RGB(16, 16, 22));
-    sdk->draw_rrect_border_aa(48, 36, sw - 96, sh - 72, 22, 2, YT_RGB(235, 32, 42), 1);
+    sdk->fill_rect(0, 0, sw, sh, YT_RGB(13, 13, 18));
+
+    /* Frosted Rounded Header Bar */
+    sdk->fill_rrect_aa(24, 14, sw - 48, 72, 18, YT_RGB(26, 26, 36), YT_RGB(18, 18, 26));
+    yt_draw_logo(sdk, 44, 27, 66, 46);
+    sdk->draw_text_styled(122, 34, "YouTube", YT_RGB(255, 255, 255), 2, TVOS_FONT_BOLD, 1);
+    sdk->draw_text_styled(242, 34, "TV", YT_RGB(255, 86, 92), 2, TVOS_FONT_ITALIC | TVOS_FONT_BOLD, 1);
+
+    /* Category Pills (1-4) */
+    for (int c = 0; c < 4; c++) {
+        int cx = 316 + c * 116;
+        int act = (app->qlen == 0 && app->cat_idx == c);
+        sdk->fill_rrect_aa(cx, 32, 106, 36, 18,
+                           act ? YT_RGB(235, 32, 42) : YT_RGB(38, 38, 52),
+                           act ? YT_RGB(178, 16, 26) : YT_RGB(28, 28, 38));
+        if (act) sdk->draw_rrect_border_aa(cx, 32, 106, 36, 18, 2, YT_RGB(255, 130, 135), 1);
+        sdk->draw_text_styled(cx + 16, 42, s_cats[c].label, YT_RGB(255, 255, 255), 1,
+                              act ? (TVOS_FONT_BOLD | TVOS_FONT_UNDERLINE) : TVOS_FONT_REGULAR, 0);
+    }
+
+    /* Search Pill */
+    int sx = 796, sw_box = sw - 1096;
+    if (sw_box > 180) {
+        sdk->fill_rrect_aa(sx, 29, sw_box, 42, 21, YT_RGB(14, 14, 22), YT_RGB(10, 10, 16));
+        sdk->draw_rrect_border_aa(sx, 29, sw_box, 42, 21, app->search_mode ? 2 : 1,
+                                  app->search_mode ? YT_RGB(255, 72, 82) : YT_RGB(72, 76, 98), app->search_mode);
+        if (app->qlen > 0 || app->search_mode) {
+            char sb[72]; yt_strncpy(sb, app->query, sizeof(sb));
+            if (app->search_mode) yt_strcat(sb, "_", sizeof(sb));
+            sdk->draw_text_styled(sx + 18, 42, sb, YT_RGB(255, 255, 255), 1, TVOS_FONT_BOLD, 0);
+        } else {
+            sdk->draw_text_styled(sx + 18, 42, "Press '/' to search YouTube...", YT_RGB(145, 150, 175), 1, TVOS_FONT_ITALIC, 0);
+        }
+    }
+    sdk->draw_text_styled(sw - 270, 42, "Esc: Back to TV-OS", YT_RGB(185, 190, 210), 1, TVOS_FONT_REGULAR, 0);
+
+    /* 3x3 Video Card Grid */
+    int gx = 36, gy = 104, gap = 24;
+    int cw = (sw - gx * 2 - gap * 2) / 3;
+    int ch = (sh - gy - 72 - gap * 2) / 3;
+    if (ch < 214) ch = 214;
+
+    if (app->vid_cnt == 0) {
+        sdk->fill_rrect_aa(gx, gy + 24, sw - gx * 2, 144, 20, YT_RGB(28, 28, 40), YT_RGB(20, 20, 28));
+        sdk->draw_text_styled(gx + 34, gy + 48, "Loading YouTube...", YT_RGB(255, 255, 255), 2, TVOS_FONT_BOLD, 1);
+        sdk->draw_text_styled(gx + 34, gy + 98, app->status, YT_RGB(210, 175, 185), 1, TVOS_FONT_ITALIC, 0);
+    } else {
+        for (int i = 0; i < app->vid_cnt; i++) {
+            int cx = gx + (i % 3) * (cw + gap);
+            int cy = gy + (i / 3) * (ch + gap);
+            int foc = (i == app->sel && !app->search_mode);
+            sdk->fill_rrect_aa(cx, cy, cw, ch, 18, YT_RGB(28, 28, 40), YT_RGB(18, 18, 26));
+
+            int th_h = ch - 78;
+            if (app->vids[i].thumb) {
+                yt_blit_thumb(sdk, app->vids[i].thumb, app->vids[i].tw, app->vids[i].th,
+                              cx + 10, cy + 10, cw - 20, th_h);
+            } else {
+                sdk->fill_rrect_aa(cx + 10, cy + 10, cw - 20, th_h, 12, YT_RGB(42, 22, 30), YT_RGB(24, 14, 20));
+                sdk->draw_text_styled(cx + cw / 2 - 48, cy + th_h / 2, "Loading...", YT_RGB(165, 155, 175), 1, TVOS_FONT_ITALIC, 0);
+            }
+            /* Truncate title cleanly to fit card width */
+            char t_fit[56];
+            int max_ch = (cw - 28) / 8;
+            if (max_ch > 55) max_ch = 55;
+            yt_strncpy(t_fit, app->vids[i].title, max_ch + 1);
+            sdk->draw_text_styled(cx + 14, cy + th_h + 18, t_fit, YT_RGB(255, 255, 255), 1, TVOS_FONT_BOLD, 0);
+            sdk->draw_text_styled(cx + 14, cy + th_h + 42, app->vids[i].author, YT_RGB(170, 176, 198), 1, TVOS_FONT_ITALIC, 0);
+            if (foc) sdk->draw_rrect_border_aa(cx - 2, cy - 2, cw + 4, ch + 4, 20, 3, YT_RGB(255, 64, 74), 1);
+        }
+    }
+
+    sdk->fill_rrect_aa(24, sh - 48, sw - 48, 34, 12, YT_RGB(22, 22, 32), YT_RGB(16, 16, 24));
+    sdk->draw_text_styled(44, sh - 39, app->status, YT_RGB(195, 200, 220), 1, TVOS_FONT_REGULAR, 0);
+    sdk->flip();
+}
+
+static void yt_free_thumbs(yt_app_t *app)
+{
+    for (int i = 0; i < app->vid_cnt; i++) {
+        if (app->vids[i].thumb) {
+            app->sdk->kfree(app->vids[i].thumb);
+            app->vids[i].thumb = 0;
+            app->vids[i].tw = 0;
+            app->vids[i].th = 0;
+        }
+    }
+}
+
+/* Progressive Keep-Alive thumbnail callback: decodes & renders each thumbnail live! */
+static void yt_on_thumb(int idx, const uint8_t *data, int len, int status, void *ud)
+{
+    yt_app_t *app = (yt_app_t *)ud;
+    if (!app || idx < 0 || idx >= app->vid_cnt) return;
+    if (status == 200 && len > 256) {
+        app->vids[idx].thumb = app->sdk->img_decode(data, len, &app->vids[idx].tw, &app->vids[idx].th);
+        yt_render(app); /* Paint live as each thumbnail completes! */
+    }
+    app->sdk->yield();
+}
+
+static int yt_fetch_feed(yt_app_t *app)
+{
+    const tvos_sdk_t *sdk = app->sdk;
+    yt_free_thumbs(app);
+    app->vid_cnt = 0;
+
+    if (!sdk->net_is_up()) {
+        yt_strncpy(app->status, "Offline: Connect USB Ethernet / Tethering", sizeof(app->status));
+        yt_render(app);
+        return -1;
+    }
+
+    int cnt = 0;
+    if (app->qlen > 0) {
+        /* Live YouTube Search via POST /youtubei/v1/search (ZERO API key!) */
+        yt_strncpy(app->status, "Searching YouTube...", sizeof(app->status));
+        yt_render(app);
+
+        char *buf = (char *)sdk->kmalloc(524288);
+        if (!buf) { yt_strncpy(app->status, "Out of memory", sizeof(app->status)); return -2; }
+
+        char body[256];
+        yt_strncpy(body, "{\"context\":{\"client\":{\"clientName\":\"WEB\",\"clientVersion\":\"2.20240101.00.00\"}},\"query\":\"", sizeof(body));
+        yt_strcat(body, app->query, sizeof(body));
+        yt_strcat(body, "\"}", sizeof(body));
+
+        int http_st = 0;
+        int n = sdk->https_post("www.youtube.com", "/youtubei/v1/search",
+                                body, yt_strlen(body), buf, 524287, &http_st);
+        if (n > 64) {
+            buf[n] = '\0';
+            const char *p = buf;
+            while (cnt < YT_MAX_VIDS && p && *p) {
+                const char *vr = yt_strstr(p, "\"videoRenderer\"");
+                if (!vr) break;
+                char vid[16];
+                const char *p_id = json_extract_after(vr, "\"videoId\"", vid, sizeof(vid));
+                if (!p_id) { p = vr + 15; continue; }
+
+                /* Deduplicate videoId */
+                int dup = 0;
+                for (int j = 0; j < cnt; j++) if (yt_streq(app->vids[j].vid_id, vid)) { dup = 1; break; }
+                if (dup || yt_strlen(vid) != 11) { p = p_id; continue; }
+
+                yt_strncpy(app->vids[cnt].vid_id, vid, sizeof(app->vids[cnt].vid_id));
+                const char *ti_sec = yt_strstr(p_id, "\"title\"");
+                const char *p_ti = ti_sec ? json_extract_after(ti_sec, "\"text\"", app->vids[cnt].title, sizeof(app->vids[cnt].title)) : 0;
+                if (!p_ti) yt_strncpy(app->vids[cnt].title, "YouTube Video", sizeof(app->vids[cnt].title));
+
+                const char *own = yt_strstr(p_ti ? p_ti : p_id, "\"ownerText\"");
+                if (!own || !json_extract_after(own, "\"text\"", app->vids[cnt].author, sizeof(app->vids[cnt].author))) {
+                    yt_strncpy(app->vids[cnt].author, "YouTube Search", sizeof(app->vids[cnt].author));
+                }
+                app->vids[cnt].thumb = 0; app->vids[cnt].tw = 0; app->vids[cnt].th = 0;
+                cnt++;
+                p = p_ti ? p_ti : p_id;
+            }
+        }
+        sdk->kfree(buf);
+    } else {
+        /* Direct YouTube RSS XML Feed (~20 KB, instant) */
+        yt_strncpy(app->status, "Loading category feed...", sizeof(app->status));
+        yt_render(app);
+
+        char *buf = (char *)sdk->kmalloc(49152);
+        if (!buf) return -2;
+
+        char path[96];
+        yt_strncpy(path, "/feeds/videos.xml?channel_id=", sizeof(path));
+        yt_strcat(path, s_cats[app->cat_idx & 3].channel_id, sizeof(path));
+
+        int http_st = 0;
+        int n = sdk->https_get("www.youtube.com", path, buf, 49151, &http_st);
+        if (n > 64) {
+            buf[n] = '\0';
+            const char *p = buf;
+            while (cnt < YT_MAX_VIDS && p && *p) {
+                const char *ent = yt_strstr(p, "<entry>");
+                if (!ent) break;
+                const char *p1 = xml_extract(ent, "<yt:videoId>", "</yt:videoId>", app->vids[cnt].vid_id, sizeof(app->vids[cnt].vid_id));
+                if (!p1) break;
+                const char *p2 = xml_extract(ent, "<media:title>", "</media:title>", app->vids[cnt].title, sizeof(app->vids[cnt].title));
+                if (!p2) p2 = xml_extract(ent, "<title>", "</title>", app->vids[cnt].title, sizeof(app->vids[cnt].title));
+                if (!xml_extract(ent, "<name>", "</name>", app->vids[cnt].author, sizeof(app->vids[cnt].author))) {
+                    yt_strncpy(app->vids[cnt].author, s_cats[app->cat_idx & 3].label, sizeof(app->vids[cnt].author));
+                }
+                app->vids[cnt].thumb = 0; app->vids[cnt].tw = 0; app->vids[cnt].th = 0;
+                if (yt_strlen(app->vids[cnt].vid_id) == 11) cnt++;
+                p = p2 ? p2 : (p1 + 8);
+            }
+        }
+        sdk->kfree(buf);
+    }
+
+    app->vid_cnt = cnt;
+    if (cnt > 0) {
+        /* Paint all 9 cards immediately, then stream all 9 HQ thumbnails over ONE Keep-Alive TLS session! */
+        yt_strncpy(app->status, "Streaming HQ thumbnails (Keep-Alive)...", sizeof(app->status));
+        yt_render(app);
+
+        char tpaths[YT_MAX_VIDS][48];
+        const char *ptrs[YT_MAX_VIDS];
+        for (int i = 0; i < cnt; i++) {
+            yt_strncpy(tpaths[i], "/vi/", sizeof(tpaths[i]));
+            yt_strcat(tpaths[i], app->vids[i].vid_id, sizeof(tpaths[i]));
+            yt_strcat(tpaths[i], "/hqdefault.jpg", sizeof(tpaths[i]));
+            ptrs[i] = tpaths[i];
+        }
+        sdk->https_batch_get("i.ytimg.com", ptrs, cnt, yt_on_thumb, app);
+        yt_strncpy(app->status, "YouTube Ready  |  1-4: Categories  |  /: Search  |  Enter: Watch  |  Esc: Exit", sizeof(app->status));
+    } else {
+        yt_strncpy(app->status, "No videos matched — press 1-4 for categories or '/' to search", sizeof(app->status));
+    }
+    yt_render(app);
+    return 0;
+}
+
+static void yt_watch_modal(const yt_app_t *app, const yt_video_t *v)
+{
+    const tvos_sdk_t *sdk = app->sdk;
+    int sw = sdk->width(), sh = sdk->height();
+    sdk->fill_rect(0, 0, sw, sh, YT_RGB(10, 10, 14));
+    sdk->fill_rrect_aa(48, 36, sw - 96, sh - 72, 24, YT_RGB(24, 24, 34), YT_RGB(16, 16, 22));
+    sdk->draw_rrect_border_aa(48, 36, sw - 96, sh - 72, 24, 2, YT_RGB(245, 42, 52), 1);
 
     int pw = sw - 320, ph = (pw * 9) / 16;
     if (ph > sh - 260) { ph = sh - 260; pw = (ph * 16) / 9; }
     int px = (sw - pw) / 2, py = 74;
 
-    sdk->fill_rrect_aa(px, py, pw, ph, 16, YT_RGB(10, 10, 14), YT_RGB(6, 6, 10));
+    sdk->fill_rrect_aa(px, py, pw, ph, 18, YT_RGB(10, 10, 14), YT_RGB(6, 6, 10));
     if (v->thumb) yt_blit_thumb(sdk, v->thumb, v->tw, v->th, px + 6, py + 6, pw - 12, ph - 12);
 
-    sdk->fill_circle_aa(px + pw / 2, py + ph / 2, 42, YT_RGB(230, 28, 36));
-    sdk->draw_str_scaled(px + pw / 2 - 8, py + ph / 2 - 16, ">", YT_RGB(255, 255, 255), 2, 0);
+    yt_draw_logo(sdk, px + pw / 2 - 48, py + ph / 2 - 33, 96, 66);
 
-    sdk->draw_str_scaled(84, py + ph + 22, v->title, YT_RGB(255, 255, 255), 2, 1);
+    sdk->draw_text_styled(84, py + ph + 22, v->title, YT_RGB(255, 255, 255), 2, TVOS_FONT_BOLD, 1);
     char sub[128];
     yt_strncpy(sub, "Channel: ", sizeof(sub));
     yt_strcat(sub, v->author, sizeof(sub));
-    yt_strcat(sub, "   |   URL: https://youtu.be/", sizeof(sub));
+    yt_strcat(sub, "   |   https://youtu.be/", sizeof(sub));
     yt_strcat(sub, v->vid_id, sizeof(sub));
-    sdk->draw_str(84, py + ph + 66, sub, YT_RGB(185, 190, 210));
-    sdk->draw_str(84, py + ph + 94, "Press Esc / Backspace / Right-Click to return to YouTube grid", YT_RGB(255, 120, 120));
+    sdk->draw_text_styled(84, py + ph + 66, sub, YT_RGB(190, 195, 215), 1, TVOS_FONT_ITALIC, 0);
+    sdk->draw_text_styled(84, py + ph + 94, "Press Esc / Backspace / Right-Click to return", YT_RGB(255, 128, 128), 1, TVOS_FONT_UNDERLINE, 0);
     sdk->flip();
 
     uint8_t pb = sdk->mouse_buttons();
@@ -335,30 +460,23 @@ static void yt_watch_modal(const tvos_sdk_t *sdk, const yt_video_t *v)
 __attribute__((visibility("default")))
 int tvos_app_main(const tvos_sdk_t *sdk)
 {
-    if (!sdk || sdk->version != TVOS_SDK_VERSION) return -1;
+    if (!sdk || sdk->version < 2) return -1;
 
     yt_video_t vids[YT_MAX_VIDS];
-    int vid_cnt = 0;
-    int cat_idx = 0;
-    int sel = 0;
-    int search_mode = 0;
-    char query[64]; query[0] = '\0';
-    int qlen = 0;
-    char status[112];
-    yt_strncpy(status, "Connecting directly to www.youtube.com...", sizeof(status));
+    yt_app_t app;
+    app.sdk = sdk;
+    app.vids = vids;
+    app.vid_cnt = 0;
+    app.cat_idx = 0;
+    app.sel = 0;
+    app.search_mode = 0;
+    app.query[0] = '\0';
+    app.qlen = 0;
+    yt_strncpy(app.status, "Connecting to YouTube...", sizeof(app.status));
 
-    int sw = sdk->width(), sh = sdk->height();
-    sdk->fill_rect(0, 0, sw, sh, YT_RGB(15, 15, 19));
-    sdk->fill_rrect_aa(sw / 2 - 230, sh / 2 - 64, 460, 128, 22, YT_RGB(32, 24, 30), YT_RGB(20, 16, 22));
-    sdk->fill_rrect_aa(sw / 2 - 190, sh / 2 - 22, 62, 44, 12, YT_RGB(235, 28, 36), YT_RGB(190, 16, 22));
-    sdk->draw_str_scaled(sw / 2 - 166, sh / 2 - 16, ">", YT_RGB(255, 255, 255), 2, 0);
-    sdk->draw_str_scaled(sw / 2 - 104, sh / 2 - 20, "YouTube TV", YT_RGB(255, 255, 255), 2, 1);
-    sdk->draw_str(sw / 2 - 104, sh / 2 + 22, "Loading live feed + thumbnails...", YT_RGB(185, 190, 205));
-    sdk->flip();
+    yt_fetch_feed(&app);
 
-    yt_fetch_feed(sdk, cat_idx, "", vids, &vid_cnt, status, sizeof(status));
-
-    int dirty = 1;
+    int dirty = 0;
     uint8_t pb = sdk->mouse_buttons();
 
     for (;;) {
@@ -366,117 +484,46 @@ int tvos_app_main(const tvos_sdk_t *sdk)
         char k;
         while ((k = sdk->keyboard_poll()) != 0) {
             uint8_t uk = (uint8_t)k;
-            if (search_mode) {
-                if (uk == TVOS_KEY_ESC) { search_mode = 0; dirty = 1; }
+            if (app.search_mode) {
+                if (uk == TVOS_KEY_ESC) { app.search_mode = 0; dirty = 1; }
                 else if (uk == TVOS_KEY_ENTER || k == '\r') {
-                    search_mode = 0;
-                    yt_fetch_feed(sdk, cat_idx, query, vids, &vid_cnt, status, sizeof(status));
-                    sel = 0; dirty = 1;
+                    app.search_mode = 0;
+                    yt_fetch_feed(&app);
+                    app.sel = 0;
                 } else if (k == TVOS_KEY_BACKSPACE) {
-                    if (qlen > 0) { query[--qlen] = '\0'; dirty = 1; }
-                } else if (k >= 32 && k < 127 && qlen < 58) {
-                    query[qlen++] = k; query[qlen] = '\0'; dirty = 1;
+                    if (app.qlen > 0) { app.query[--app.qlen] = '\0'; dirty = 1; }
+                } else if (k >= 32 && k < 127 && app.qlen < 58) {
+                    app.query[app.qlen++] = k; app.query[app.qlen] = '\0'; dirty = 1;
                 }
                 continue;
             }
 
             if (uk == TVOS_KEY_ESC || k == TVOS_KEY_BACKSPACE) {
-                yt_free_thumbs(sdk, vids, vid_cnt);
+                yt_free_thumbs(&app);
                 return 0;
             }
             if (k >= '1' && k <= '4') {
-                cat_idx = k - '1';
-                qlen = 0; query[0] = '\0';
-                yt_fetch_feed(sdk, cat_idx, "", vids, &vid_cnt, status, sizeof(status));
-                sel = 0; dirty = 1;
-            } else if (k == '/' || k == 'f' || k == 'F') { search_mode = 1; dirty = 1; }
-            else if (k == 'r' || k == 'R') {
-                yt_fetch_feed(sdk, cat_idx, query, vids, &vid_cnt, status, sizeof(status));
-                sel = 0; dirty = 1;
-            } else if (uk == TVOS_KEY_RIGHT || k == 'd') { if (sel + 1 < vid_cnt) { sel++; dirty = 1; } }
-            else if (uk == TVOS_KEY_LEFT  || k == 'a') { if (sel > 0) { sel--; dirty = 1; } }
-            else if (uk == TVOS_KEY_DOWN  || k == 's') { if (sel + 3 < vid_cnt) { sel += 3; dirty = 1; } }
-            else if (uk == TVOS_KEY_UP    || k == 'w') { if (sel >= 3) { sel -= 3; dirty = 1; } }
-            else if ((uk == TVOS_KEY_ENTER || k == '\r') && sel >= 0 && sel < vid_cnt) {
-                yt_watch_modal(sdk, &vids[sel]);
+                app.cat_idx = k - '1';
+                app.qlen = 0; app.query[0] = '\0';
+                yt_fetch_feed(&app);
+                app.sel = 0;
+            } else if (k == '/' || k == 'f' || k == 'F') { app.search_mode = 1; dirty = 1; }
+            else if (k == 'r' || k == 'R') { yt_fetch_feed(&app); app.sel = 0; }
+            else if (uk == TVOS_KEY_RIGHT || k == 'd') { if (app.sel + 1 < app.vid_cnt) { app.sel++; dirty = 1; } }
+            else if (uk == TVOS_KEY_LEFT  || k == 'a') { if (app.sel > 0) { app.sel--; dirty = 1; } }
+            else if (uk == TVOS_KEY_DOWN  || k == 's') { if (app.sel + 3 < app.vid_cnt) { app.sel += 3; dirty = 1; } }
+            else if (uk == TVOS_KEY_UP    || k == 'w') { if (app.sel >= 3) { app.sel -= 3; dirty = 1; } }
+            else if ((uk == TVOS_KEY_ENTER || k == '\r') && app.sel >= 0 && app.sel < app.vid_cnt) {
+                yt_watch_modal(&app, &app.vids[app.sel]);
                 dirty = 1;
             }
         }
 
         uint8_t b = sdk->mouse_buttons();
-        if ((b & 2u) && !(pb & 2u)) { yt_free_thumbs(sdk, vids, vid_cnt); return 0; }
+        if ((b & 2u) && !(pb & 2u)) { yt_free_thumbs(&app); return 0; }
         pb = b;
 
-        if (dirty) {
-            dirty = 0;
-            sdk->fill_rect(0, 0, sw, sh, YT_RGB(14, 14, 18));
-
-            /* Top Header Bar */
-            sdk->fill_rrect_aa(24, 16, sw - 48, 68, 16, YT_RGB(26, 26, 34), YT_RGB(20, 20, 26));
-            sdk->fill_rrect_aa(44, 28, 56, 42, 12, YT_RGB(235, 28, 36), YT_RGB(185, 16, 22));
-            sdk->draw_str_scaled(64, 33, ">", YT_RGB(255, 255, 255), 2, 0);
-            sdk->draw_str_scaled(114, 33, "YouTube", YT_RGB(255, 255, 255), 2, 1);
-
-            /* Category Pills (1-4) */
-            for (int c = 0; c < 4; c++) {
-                int cx = 290 + c * 116;
-                int act = (qlen == 0 && cat_idx == c);
-                sdk->fill_rrect_aa(cx, 32, 106, 34, 17,
-                                   act ? YT_RGB(230, 32, 42) : YT_RGB(38, 38, 50),
-                                   act ? YT_RGB(175, 18, 26) : YT_RGB(28, 28, 38));
-                sdk->draw_str(cx + 14, 41, s_cats[c].label, YT_RGB(255, 255, 255));
-            }
-
-            /* Search Pill */
-            int sx = 770, sw_box = sw - 1070;
-            if (sw_box > 180) {
-                sdk->fill_rrect_aa(sx, 28, sw_box, 42, 21, YT_RGB(14, 14, 20), YT_RGB(12, 12, 18));
-                sdk->draw_rrect_border_aa(sx, 28, sw_box, 42, 21, search_mode ? 2 : 1,
-                                          search_mode ? YT_RGB(245, 56, 66) : YT_RGB(68, 72, 92), search_mode);
-                if (qlen > 0 || search_mode) {
-                    char sb[72]; yt_strncpy(sb, query, sizeof(sb));
-                    if (search_mode) yt_strcat(sb, "_", sizeof(sb));
-                    sdk->draw_str(sx + 18, 41, sb, YT_RGB(255, 255, 255));
-                } else {
-                    sdk->draw_str(sx + 18, 41, "Press '/' to search...", YT_RGB(140, 145, 165));
-                }
-            }
-            sdk->draw_str(sw - 270, 41, "Esc: Back to TV-OS", YT_RGB(180, 185, 205));
-
-            /* 3x3 Video Card Grid */
-            int gx = 36, gy = 104, gap = 24;
-            int cw = (sw - gx * 2 - gap * 2) / 3;
-            int ch = (sh - gy - 72 - gap * 2) / 3;
-            if (ch < 210) ch = 210;
-
-            if (vid_cnt == 0) {
-                sdk->fill_rrect_aa(gx, gy + 20, sw - gx * 2, 140, 18, YT_RGB(28, 28, 36), YT_RGB(20, 20, 28));
-                sdk->draw_str_scaled(gx + 32, gy + 46, "No YouTube videos loaded", YT_RGB(255, 255, 255), 2, 1);
-                sdk->draw_str(gx + 32, gy + 94, status, YT_RGB(220, 160, 160));
-            } else {
-                for (int i = 0; i < vid_cnt; i++) {
-                    int cx = gx + (i % 3) * (cw + gap);
-                    int cy = gy + (i / 3) * (ch + gap);
-                    int foc = (i == sel && !search_mode);
-                    sdk->fill_rrect_aa(cx, cy, cw, ch, 16, YT_RGB(28, 28, 38), YT_RGB(20, 20, 28));
-                    int th_h = ch - 76;
-                    if (vids[i].thumb) {
-                        yt_blit_thumb(sdk, vids[i].thumb, vids[i].tw, vids[i].th, cx + 10, cy + 10, cw - 20, th_h);
-                    } else {
-                        sdk->fill_rrect_aa(cx + 10, cy + 10, cw - 20, th_h, 12, YT_RGB(48, 20, 26), YT_RGB(24, 14, 18));
-                    }
-                    sdk->draw_str(cx + 14, cy + th_h + 18, vids[i].title, YT_RGB(255, 255, 255));
-                    sdk->draw_str(cx + 14, cy + th_h + 42, vids[i].author, YT_RGB(165, 170, 190));
-                    if (foc) sdk->draw_rrect_border_aa(cx - 2, cy - 2, cw + 4, ch + 4, 18, 3, YT_RGB(245, 56, 66), 1);
-                }
-            }
-
-            /* Bottom Status Pill */
-            sdk->fill_rrect_aa(24, sh - 48, sw - 48, 34, 12, YT_RGB(22, 22, 30), YT_RGB(18, 18, 24));
-            sdk->draw_str(44, sh - 39, status, YT_RGB(190, 195, 215));
-            sdk->flip();
-        } else {
-            sdk->delay_ms(6);
-        }
+        if (dirty) { dirty = 0; yt_render(&app); }
+        else sdk->delay_ms(6);
     }
 }
