@@ -434,6 +434,29 @@ static void yt_unescape_url(char *s)
     *w = '\0';
 }
 
+/* Cached YouTube visitorData token for ANDROID_VR player calls */
+static char s_visitor_data[64] = "";
+
+static void yt_ensure_visitor_data(const tvos_sdk_t *sdk)
+{
+    if (s_visitor_data[0]) return;
+    char *swbuf = (char *)sdk->kmalloc(8192);
+    if (!swbuf) return;
+    int st = 0;
+    int n = sdk->https_get("www.youtube.com", "/sw.js_data", swbuf, 8191, &st);
+    if (n > 20) {
+        swbuf[n] = '\0';
+        const char *p = yt_strstr(swbuf, "\"Cg");
+        if (p) {
+            p++;
+            int i = 0;
+            while (p[i] && p[i] != '"' && i < 63) { s_visitor_data[i] = p[i]; i++; }
+            s_visitor_data[i] = '\0';
+        }
+    }
+    sdk->kfree(swbuf);
+}
+
 static void yt_watch_modal(const yt_app_t *app, const yt_video_t *v)
 {
     const tvos_sdk_t *sdk = app->sdk;
@@ -451,50 +474,76 @@ static void yt_watch_modal(const yt_app_t *app, const yt_video_t *v)
     yt_draw_logo(sdk, px + pw / 2 - 48, py + ph / 2 - 33, 96, 66);
 
     sdk->draw_text_styled(84, py + ph + 22, v->title, YT_RGB(255, 255, 255), 2, TVOS_FONT_BOLD, 1);
-    sdk->draw_text_styled(84, py + ph + 66, "Resolving YouTube H.264 MP4 stream (itag=18)...", YT_RGB(120, 220, 255), 1, TVOS_FONT_ITALIC, 0);
+    sdk->draw_text_styled(84, py + ph + 66, "Resolving YouTube H.264 MP4 stream...", YT_RGB(120, 220, 255), 1, TVOS_FONT_ITALIC, 0);
     sdk->flip();
 
-    /* Resolve direct progressive MP4 stream via InnerTube ANDROID_VR (no API key) */
+    /* Resolve direct progressive MP4 (or adaptive H.264 fallback) via ANDROID_VR + visitorData */
     if (sdk->version >= 3 && sdk->play_mp4_https) {
+        yt_ensure_visitor_data(sdk);
         char *pbuf = (char *)sdk->kmalloc(262144);
         if (pbuf) {
-            char body[320];
-            yt_strncpy(body, "{\"context\":{\"client\":{\"clientName\":\"ANDROID_VR\",\"clientVersion\":\"1.60.19\",\"deviceMake\":\"Oculus\",\"deviceModel\":\"Quest 3\",\"osName\":\"Android\",\"osVersion\":\"12L\",\"androidSdkVersion\":32,\"hl\":\"en\",\"gl\":\"US\"}},\"videoId\":\"", sizeof(body));
+            char body[512];
+            yt_strncpy(body, "{\"context\":{\"client\":{\"clientName\":\"ANDROID_VR\",\"clientVersion\":\"1.60.19\",\"deviceMake\":\"Oculus\",\"deviceModel\":\"Quest 3\",\"osName\":\"Android\",\"osVersion\":\"12L\",\"androidSdkVersion\":32,\"hl\":\"en\",\"gl\":\"US\"", sizeof(body));
+            if (s_visitor_data[0]) {
+                yt_strcat(body, ",\"visitorData\":\"", sizeof(body));
+                yt_strcat(body, s_visitor_data, sizeof(body));
+                yt_strcat(body, "\"", sizeof(body));
+            }
+            yt_strcat(body, "}},\"videoId\":\"", sizeof(body));
             yt_strcat(body, v->vid_id, sizeof(body));
-            yt_strcat(body, "\"}", sizeof(body));
+            yt_strcat(body, "\",\"contentCheckOk\":true,\"racyCheckOk\":true}", sizeof(body));
 
             int st = 0;
             int n = sdk->https_post("www.youtube.com", "/youtubei/v1/player",
                                     body, yt_strlen(body), pbuf, 262143, &st);
             if (n > 128) {
                 pbuf[n] = '\0';
-                const char *fmts = yt_strstr(pbuf, "\"formats\"");
-                if (fmts) {
-                    char *url = (char *)sdk->kmalloc(2048);
-                    if (url && json_extract_after(fmts, "\"url\"", url, 2048)) {
-                        yt_unescape_url(url);
-                        /* Split https://<host><path> */
-                        const char *hs = yt_strstr(url, "https://");
-                        if (hs) {
-                            hs += 8;
-                            const char *sl = yt_strstr(hs, "/");
-                            if (sl) {
-                                char shost[128];
-                                int hlen = (int)(sl - hs);
-                                if (hlen > 0 && hlen < 127) {
-                                    for (int i = 0; i < hlen; i++) shost[i] = hs[i];
-                                    shost[hlen] = '\0';
-                                    int prc = sdk->play_mp4_https(shost, sl, v->title);
-                                    sdk->kfree(url);
-                                    sdk->kfree(pbuf);
-                                    if (prc == 0) return; /* Normal playback exit */
-                                    goto fallback_preview;
-                                }
+                /* 1. Try progressive formats[] (itag=18) first; 2. Fallback to adaptiveFormats[] avc1 */
+                const char *src_sec = yt_strstr(pbuf, "\"formats\"");
+                char *url = (char *)sdk->kmalloc(2048);
+                int got_url = 0;
+                if (url && src_sec) {
+                    const char *af = yt_strstr(src_sec, "\"adaptiveFormats\"");
+                    const char *u_pos = yt_strstr(src_sec, "\"url\"");
+                    if (u_pos && (!af || u_pos < af)) {
+                        if (json_extract_after(src_sec, "\"url\"", url, 2048)) got_url = 1;
+                    }
+                }
+                if (url && !got_url) {
+                    const char *af = yt_strstr(pbuf, "\"adaptiveFormats\"");
+                    while (af) {
+                        const char *u_pos = yt_strstr(af, "\"url\"");
+                        if (!u_pos) break;
+                        const char *mt = yt_strstr(u_pos, "video/mp4");
+                        const char *avc = mt ? yt_strstr(mt, "avc1") : 0;
+                        if (mt && avc && (mt - u_pos) < 1600 && (avc - mt) < 40) {
+                            if (json_extract_after(af, "\"url\"", url, 2048)) { got_url = 1; break; }
+                        }
+                        af = u_pos + 6;
+                    }
+                }
+                if (url && got_url) {
+                    yt_unescape_url(url);
+                    const char *hs = yt_strstr(url, "https://");
+                    if (hs) {
+                        hs += 8;
+                        const char *sl = yt_strstr(hs, "/");
+                        if (sl) {
+                            char shost[128];
+                            int hlen = (int)(sl - hs);
+                            if (hlen > 0 && hlen < 127) {
+                                for (int i = 0; i < hlen; i++) shost[i] = hs[i];
+                                shost[hlen] = '\0';
+                                int prc = sdk->play_mp4_https(shost, sl, v->title);
+                                sdk->kfree(url);
+                                sdk->kfree(pbuf);
+                                if (prc == 0) return;
+                                goto fallback_preview;
                             }
                         }
                     }
-                    if (url) sdk->kfree(url);
                 }
+                if (url) sdk->kfree(url);
             }
             sdk->kfree(pbuf);
         }
@@ -502,7 +551,7 @@ static void yt_watch_modal(const yt_app_t *app, const yt_video_t *v)
 
 fallback_preview:
     sdk->fill_rrect_aa(80, py + ph + 62, sw - 160, 62, 10, YT_RGB(24, 24, 34), YT_RGB(20, 20, 28));
-    sdk->draw_text_styled(84, py + ph + 66, "Stream unavailable for this video — press Esc / Back to return", YT_RGB(255, 130, 130), 1, TVOS_FONT_ITALIC, 0);
+    sdk->draw_text_styled(84, py + ph + 66, "Stream unavailable for this video - press Esc / Back to return", YT_RGB(255, 130, 130), 1, TVOS_FONT_ITALIC, 0);
     sdk->flip();
 
     uint8_t pb = sdk->mouse_buttons();

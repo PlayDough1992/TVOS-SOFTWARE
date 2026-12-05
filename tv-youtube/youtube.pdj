@@ -1,7 +1,7 @@
 name=tv-youtube
 display_name=YouTube
-version=1.2.0
+version=1.2.1
 creator=PlayDough1992
 binary=youtube.pda
 category=Streaming
-description=YouTube TV: Live H.264 MP4 streaming playback, HQ thumbnails & search
+description=YouTube TV: Live H.264 MP4 streaming (visitorData + adaptive fallback)
