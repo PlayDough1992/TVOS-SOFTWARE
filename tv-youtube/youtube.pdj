@@ -1,0 +1,7 @@
+name=tv-youtube
+display_name=YouTube
+version=1.0.0
+creator=PlayDough1992
+binary=youtube.pda
+category=Streaming
+description=YouTube for TV-OS: Browse trending, search videos & preview thumbnails
