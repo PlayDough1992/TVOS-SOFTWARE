@@ -7,7 +7,7 @@
 #include <stdint.h>
 #include <stddef.h>
 
-#define TVOS_SDK_VERSION 2
+#define TVOS_SDK_VERSION 3
 
 /* Key codes matching TV-OS keyboard/remote/D-pad */
 #define TVOS_KEY_UP        0x11
@@ -67,6 +67,10 @@ typedef struct tvos_sdk {
                             char *buf, int buf_size, int *out_status);
     int       (*https_batch_get)(const char *host, const char **paths, int count,
                                  tvos_batch_cb_t cb, void *ud);
+
+    /* SDK v3 Extensions: Streaming MP4 + H.264 Video Playback */
+    int       (*play_mp4_https)(const char *host, const char *path, const char *title);
+    int       (*play_mp4_file)(const char *vfs_path, const char *title);
 } tvos_sdk_t;
 
 typedef int (*tvos_app_entry_t)(const tvos_sdk_t *sdk);

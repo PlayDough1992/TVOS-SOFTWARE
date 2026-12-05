@@ -418,6 +418,22 @@ static int yt_fetch_feed(yt_app_t *app)
     return 0;
 }
 
+/* Decode JSON \u0026 (&) and \/ (/) escapes inside YouTube stream URLs */
+static void yt_unescape_url(char *s)
+{
+    char *r = s, *w = s;
+    while (*r) {
+        if (r[0] == '\\' && r[1] == 'u' && r[2] == '0' && r[3] == '0' && r[4] == '2' && r[5] == '6') {
+            *w++ = '&'; r += 6; continue;
+        }
+        if (r[0] == '\\' && r[1] == '/') {
+            *w++ = '/'; r += 2; continue;
+        }
+        *w++ = *r++;
+    }
+    *w = '\0';
+}
+
 static void yt_watch_modal(const yt_app_t *app, const yt_video_t *v)
 {
     const tvos_sdk_t *sdk = app->sdk;
@@ -432,17 +448,61 @@ static void yt_watch_modal(const yt_app_t *app, const yt_video_t *v)
 
     sdk->fill_rrect_aa(px, py, pw, ph, 18, YT_RGB(10, 10, 14), YT_RGB(6, 6, 10));
     if (v->thumb) yt_blit_thumb(sdk, v->thumb, v->tw, v->th, px + 6, py + 6, pw - 12, ph - 12);
-
     yt_draw_logo(sdk, px + pw / 2 - 48, py + ph / 2 - 33, 96, 66);
 
     sdk->draw_text_styled(84, py + ph + 22, v->title, YT_RGB(255, 255, 255), 2, TVOS_FONT_BOLD, 1);
-    char sub[128];
-    yt_strncpy(sub, "Channel: ", sizeof(sub));
-    yt_strcat(sub, v->author, sizeof(sub));
-    yt_strcat(sub, "   |   https://youtu.be/", sizeof(sub));
-    yt_strcat(sub, v->vid_id, sizeof(sub));
-    sdk->draw_text_styled(84, py + ph + 66, sub, YT_RGB(190, 195, 215), 1, TVOS_FONT_ITALIC, 0);
-    sdk->draw_text_styled(84, py + ph + 94, "Press Esc / Backspace / Right-Click to return", YT_RGB(255, 128, 128), 1, TVOS_FONT_UNDERLINE, 0);
+    sdk->draw_text_styled(84, py + ph + 66, "Resolving YouTube H.264 MP4 stream (itag=18)...", YT_RGB(120, 220, 255), 1, TVOS_FONT_ITALIC, 0);
+    sdk->flip();
+
+    /* Resolve direct progressive MP4 stream via InnerTube ANDROID_VR (no API key) */
+    if (sdk->version >= 3 && sdk->play_mp4_https) {
+        char *pbuf = (char *)sdk->kmalloc(262144);
+        if (pbuf) {
+            char body[320];
+            yt_strncpy(body, "{\"context\":{\"client\":{\"clientName\":\"ANDROID_VR\",\"clientVersion\":\"1.60.19\",\"deviceMake\":\"Oculus\",\"deviceModel\":\"Quest 3\",\"osName\":\"Android\",\"osVersion\":\"12L\",\"androidSdkVersion\":32,\"hl\":\"en\",\"gl\":\"US\"}},\"videoId\":\"", sizeof(body));
+            yt_strcat(body, v->vid_id, sizeof(body));
+            yt_strcat(body, "\"}", sizeof(body));
+
+            int st = 0;
+            int n = sdk->https_post("www.youtube.com", "/youtubei/v1/player",
+                                    body, yt_strlen(body), pbuf, 262143, &st);
+            if (n > 128) {
+                pbuf[n] = '\0';
+                const char *fmts = yt_strstr(pbuf, "\"formats\"");
+                if (fmts) {
+                    char *url = (char *)sdk->kmalloc(2048);
+                    if (url && json_extract_after(fmts, "\"url\"", url, 2048)) {
+                        yt_unescape_url(url);
+                        /* Split https://<host><path> */
+                        const char *hs = yt_strstr(url, "https://");
+                        if (hs) {
+                            hs += 8;
+                            const char *sl = yt_strstr(hs, "/");
+                            if (sl) {
+                                char shost[128];
+                                int hlen = (int)(sl - hs);
+                                if (hlen > 0 && hlen < 127) {
+                                    for (int i = 0; i < hlen; i++) shost[i] = hs[i];
+                                    shost[hlen] = '\0';
+                                    int prc = sdk->play_mp4_https(shost, sl, v->title);
+                                    sdk->kfree(url);
+                                    sdk->kfree(pbuf);
+                                    if (prc == 0) return; /* Normal playback exit */
+                                    goto fallback_preview;
+                                }
+                            }
+                        }
+                    }
+                    if (url) sdk->kfree(url);
+                }
+            }
+            sdk->kfree(pbuf);
+        }
+    }
+
+fallback_preview:
+    sdk->fill_rrect_aa(80, py + ph + 62, sw - 160, 62, 10, YT_RGB(24, 24, 34), YT_RGB(20, 20, 28));
+    sdk->draw_text_styled(84, py + ph + 66, "Stream unavailable for this video — press Esc / Back to return", YT_RGB(255, 130, 130), 1, TVOS_FONT_ITALIC, 0);
     sdk->flip();
 
     uint8_t pb = sdk->mouse_buttons();
