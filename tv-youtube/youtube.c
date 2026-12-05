@@ -460,8 +460,9 @@ static int yt_parse_kv(const char *buf, const char *key, char *out, int max_n)
     const char *p = yt_strstr(buf, key);
     if (!p) return 0;
     p += yt_strlen(key);
+    while (*p == ' ' || *p == '\t' || *p == '"' || *p == '\'') p++;
     int i = 0;
-    while (p[i] && p[i] != '\n' && p[i] != '\r' && i < max_n - 1) {
+    while (p[i] && p[i] != '\n' && p[i] != '\r' && p[i] != ' ' && p[i] != '"' && p[i] != '\'' && i < max_n - 1) {
         out[i] = p[i]; i++;
     }
     out[i] = '\0';
@@ -472,10 +473,23 @@ static int yt_load_oauth_client(const tvos_sdk_t *sdk)
 {
     if (s_oauth_client_id[0] && s_oauth_client_secret[0]) return 1;
     if (sdk->version < 4 || !sdk->read_file) return 0;
-    char buf[512];
-    int n = sdk->read_file("/mnt/sdcard/youtube_oauth.txt", buf, sizeof(buf) - 1);
-    if (n <= 0) n = sdk->read_file("/etc/youtube_oauth.txt", buf, sizeof(buf) - 1);
-    if (n <= 0) return 0;
+    char buf[1024];
+    static const char *paths[8] = {
+        "/mnt/sdcard/youtube_oauth.txt",
+        "/mnt/sdcard/YOUTUB~1.TXT",
+        "/mnt/sdcard/oauth.txt",
+        "/mnt/sdcard/OAUTH.TXT",
+        "/mnt/sdcard/yt_oauth.txt",
+        "/mnt/sdcard/YT_OAUTH.TXT",
+        "/mnt/sdcard/youtube_oauth.txt.txt",
+        "/etc/youtube_oauth.txt"
+    };
+    int n = -1;
+    for (int i = 0; i < 8; i++) {
+        n = sdk->read_file(paths[i], buf, sizeof(buf) - 1);
+        if (n > 10) break;
+    }
+    if (n <= 10) return 0;
     buf[n] = '\0';
     yt_parse_kv(buf, "client_id=", s_oauth_client_id, sizeof(s_oauth_client_id));
     yt_parse_kv(buf, "client_secret=", s_oauth_client_secret, sizeof(s_oauth_client_secret));
