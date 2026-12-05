@@ -1,7 +1,7 @@
 name=tv-youtube
 display_name=YouTube
-version=1.0.1
+version=1.0.2
 creator=PlayDough1992
 binary=youtube.pda
 category=Streaming
-description=Direct YouTube TV client (no API key needed): live feeds, search & thumbnails
+description=Direct YouTube TV client: sharp HQ thumbnails, live feeds & search

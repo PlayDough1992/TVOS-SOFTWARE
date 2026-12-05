@@ -119,15 +119,15 @@ static void yt_free_thumbs(const tvos_sdk_t *sdk, yt_video_t *vids, int cnt)
 
 static void yt_load_thumbnails(const tvos_sdk_t *sdk, yt_video_t *vids, int cnt)
 {
-    uint8_t *jbuf = (uint8_t *)sdk->kmalloc(49152);
+    uint8_t *jbuf = (uint8_t *)sdk->kmalloc(65536);
     if (!jbuf) return;
     for (int i = 0; i < cnt; i++) {
         char tpath[64];
         yt_strncpy(tpath, "/vi/", sizeof(tpath));
         yt_strcat(tpath, vids[i].vid_id, sizeof(tpath));
-        yt_strcat(tpath, "/mqdefault.jpg", sizeof(tpath));
+        yt_strcat(tpath, "/hqdefault.jpg", sizeof(tpath));
         int st = 0;
-        int jn = sdk->https_get("i.ytimg.com", tpath, (char *)jbuf, 49151, &st);
+        int jn = sdk->https_get("i.ytimg.com", tpath, (char *)jbuf, 65535, &st);
         if (jn > 256 && st == 200) {
             vids[i].thumb = sdk->img_decode(jbuf, jn, &vids[i].tw, &vids[i].th);
         }
@@ -245,21 +245,50 @@ static int yt_fetch_feed(const tvos_sdk_t *sdk, int cat_idx, const char *query,
     return 0;
 }
 
+/* Smooth bilinear-filtered thumbnail blit (auto-crops 4:3 hqdefault letterbox to 16:9) */
 static void yt_blit_thumb(const tvos_sdk_t *sdk, const uint32_t *pix, int tw, int th,
                           int dx, int dy, int dw, int dh)
 {
-    if (!pix || tw <= 0 || th <= 0) return;
+    if (!pix || tw <= 1 || th <= 1 || dw <= 0 || dh <= 0) return;
     uint32_t *bb = sdk->backbuffer();
     int sw = sdk->width(), sh = sdk->height();
+
+    /* Crop 45px top/bottom black bars on 480x360 hqdefault.jpg -> crisp 480x270 16:9 */
+    int crop_y = (tw == 480 && th == 360) ? 45 : 0;
+    int eff_h  = th - crop_y * 2;
+    if (eff_h < 2) { crop_y = 0; eff_h = th; }
+
     for (int y = 0; y < dh; y++) {
         int py = dy + y;
         if (py < 0 || py >= sh) continue;
-        int sy = (y * th) / dh;
-        const uint32_t *srow = pix + (size_t)sy * (size_t)tw;
+        int fy = (y * (eff_h - 1) * 256) / (dh > 1 ? dh - 1 : 1);
+        int sy0 = crop_y + (fy >> 8);
+        int sy1 = (sy0 + 1 < th) ? sy0 + 1 : sy0;
+        int wy = fy & 255;
+        int iwy = 256 - wy;
+        const uint32_t *r0 = pix + (size_t)sy0 * (size_t)tw;
+        const uint32_t *r1 = pix + (size_t)sy1 * (size_t)tw;
         uint32_t *drow = bb + (size_t)py * (size_t)sw + dx;
+
         for (int x = 0; x < dw; x++) {
             int px = dx + x;
-            if (px >= 0 && px < sw) drow[x] = srow[(x * tw) / dw] & 0x00FFFFFFu;
+            if (px < 0 || px >= sw) continue;
+            int fx = (x * (tw - 1) * 256) / (dw > 1 ? dw - 1 : 1);
+            int sx0 = fx >> 8;
+            int sx1 = (sx0 + 1 < tw) ? sx0 + 1 : sx0;
+            int wx = fx & 255;
+            int iwx = 256 - wx;
+
+            uint32_t c00 = r0[sx0], c10 = r0[sx1];
+            uint32_t c01 = r1[sx0], c11 = r1[sx1];
+
+            uint32_t r = ((((c00 >> 16) & 255) * iwx + ((c10 >> 16) & 255) * wx) * iwy +
+                          (((c01 >> 16) & 255) * iwx + ((c11 >> 16) & 255) * wx) * wy) >> 16;
+            uint32_t g = ((((c00 >>  8) & 255) * iwx + ((c10 >>  8) & 255) * wx) * iwy +
+                          (((c01 >>  8) & 255) * iwx + ((c11 >>  8) & 255) * wx) * wy) >> 16;
+            uint32_t b = ((( c00        & 255) * iwx + ( c10        & 255) * wx) * iwy +
+                          (( c01        & 255) * iwx + ( c11        & 255) * wx) * wy) >> 16;
+            drow[x] = (r << 16) | (g << 8) | b;
         }
     }
 }

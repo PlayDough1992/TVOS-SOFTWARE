@@ -1,3 +1,3 @@
 # TV-OS Official Software Repository (TVOS-SOFTWARE)
 # Format: pkg_name|Display Name|version|creator|description
-tv-youtube|YouTube|1.0.1|PlayDough1992|Direct YouTube TV client (no API key needed): live feeds, search & thumbnails
+tv-youtube|YouTube|1.0.2|PlayDough1992|Direct YouTube TV client: sharp HQ thumbnails, live feeds & search
