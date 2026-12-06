@@ -475,8 +475,8 @@ static int yt_load_oauth_client(const tvos_sdk_t *sdk)
     if (sdk->version < 4 || !sdk->read_file) return 0;
     char buf[1024];
     static const char *paths[8] = {
-        "/mnt/sdcard/youtube_oauth.txt",
         "/mnt/sdcard/YOUTUB~1.TXT",
+        "/mnt/sdcard/youtube_oauth.txt",
         "/mnt/sdcard/oauth.txt",
         "/mnt/sdcard/OAUTH.TXT",
         "/mnt/sdcard/yt_oauth.txt",
@@ -549,10 +549,10 @@ static void yt_load_saved_tokens(yt_app_t *app)
 
 static void yt_draw_qr(const tvos_sdk_t *sdk, const char *text, int x, int y, int scale)
 {
-    uint8_t qr[qrcodegen_BUFFER_LEN_MAX];
-    uint8_t tmp[qrcodegen_BUFFER_LEN_MAX];
+    uint8_t qr[qrcodegen_BUFFER_LEN_FOR_VERSION(8)];
+    uint8_t tmp[qrcodegen_BUFFER_LEN_FOR_VERSION(8)];
     if (!qrcodegen_encodeText(text, tmp, qr, qrcodegen_Ecc_MEDIUM,
-                              qrcodegen_VERSION_MIN, qrcodegen_VERSION_MAX,
+                              qrcodegen_VERSION_MIN, 8,
                               qrcodegen_Mask_AUTO, true)) return;
 
     int sz = qrcodegen_getSize(qr);
@@ -598,6 +598,15 @@ static void yt_oauth_signin_modal(yt_app_t *app)
             sdk->delay_ms(10);
         }
     }
+
+    /* Immediate visual feedback before TLS handshake to Google OAuth */
+    sdk->fill_rect(0, 0, sw, sh, YT_RGB(12, 12, 18));
+    sdk->fill_rrect_aa(110, 110, sw - 220, sh - 220, 26, YT_RGB(26, 26, 38), YT_RGB(18, 18, 28));
+    sdk->draw_rrect_border_aa(110, 110, sw - 220, sh - 220, 26, 2, YT_RGB(245, 42, 52), 1);
+    yt_draw_logo(sdk, sw / 2 - 48, sh / 2 - 90, 96, 66);
+    sdk->draw_text_styled(sw / 2 - 220, sh / 2 + 6, "Connecting to Google Sign-In...", YT_RGB(255, 255, 255), 2, TVOS_FONT_BOLD, 1);
+    sdk->draw_text_styled(sw / 2 - 165, sh / 2 + 54, "Generating QR code for your TV...", YT_RGB(130, 225, 255), 1, TVOS_FONT_ITALIC, 0);
+    sdk->flip();
 
     /* Request device_code + user_code from Google OAuth 2.0 Device endpoint */
     char body[384], resp[2048];
@@ -889,7 +898,41 @@ int tvos_app_main(const tvos_sdk_t *sdk)
         }
 
         uint8_t b = sdk->mouse_buttons();
+        int mx = sdk->mouse_x(), my = sdk->mouse_y();
         if ((b & 2u) && !(pb & 2u)) { yt_free_thumbs(&app); return 0; }
+        if ((b & 1u) && !(pb & 1u)) {
+            int sw = sdk->width(), sh = sdk->height();
+            if (my >= 14 && my <= 86) {
+                /* Top header clicks: Categories 1-4, Search, Sign In, Exit */
+                if (mx >= 316 && mx < 780) {
+                    int c = (mx - 316) / 116;
+                    if (c >= 0 && c < 4) {
+                        app.cat_idx = c; app.qlen = 0; app.query[0] = '\0'; app.search_mode = 0;
+                        yt_fetch_feed(&app); app.sel = 0;
+                    }
+                } else if (mx >= 796 && mx < sw - 400) {
+                    app.search_mode = 1; dirty = 1;
+                } else if (mx >= sw - 392 && mx < sw - 278) {
+                    yt_oauth_signin_modal(&app); dirty = 1;
+                } else if (mx >= sw - 270) {
+                    yt_free_thumbs(&app); return 0;
+                }
+            } else if (my >= 104 && my < sh - 56 && app.vid_cnt > 0) {
+                /* 3x3 Video Card click */
+                int gx = 36, gy = 104, gap = 24;
+                int cw = (sw - gx * 2 - gap * 2) / 3;
+                int ch = (sh - gy - 72 - gap * 2) / 3;
+                if (ch < 214) ch = 214;
+                int col = (mx - gx) / (cw + gap);
+                int row = (my - gy) / (ch + gap);
+                int idx = row * 3 + col;
+                if (col >= 0 && col < 3 && idx >= 0 && idx < app.vid_cnt) {
+                    app.sel = idx;
+                    yt_watch_modal(&app, &app.vids[idx]);
+                    dirty = 1;
+                }
+            }
+        }
         pb = b;
 
         if (dirty) { dirty = 0; yt_render(&app); }

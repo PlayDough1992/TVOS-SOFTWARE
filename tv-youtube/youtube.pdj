@@ -1,7 +1,7 @@
 name=tv-youtube
 display_name=YouTube
-version=1.3.1
+version=1.3.2
 creator=PlayDough1992
 binary=youtube.pda
 category=Streaming
-description=YouTube TV: QR Code OAuth Sign-In (FAT32 8.3 & Notepad compat), MP4 & search
+description=YouTube TV: Full mouse click + keyboard nav, QR OAuth Sign-In & MP4 stream
