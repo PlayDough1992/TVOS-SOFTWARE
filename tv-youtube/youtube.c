@@ -739,68 +739,56 @@ static void yt_watch_modal(const yt_app_t *app, const yt_video_t *v)
     char diag[96];
     yt_strncpy(diag, "Stream unavailable - press Esc / Back to return", sizeof(diag));
 
-    /* Resolve direct progressive MP4 (or adaptive H.264 fallback) via ANDROID_VR.
-     * Attach OAuth Bearer token ONLY for /youtubei/v1/player (never for feeds!),
-     * and auto-refresh the 1-hour access token on 401 or LOGIN_REQUIRED. */
+    /* Resolve direct progressive MP4 (or adaptive H.264 fallback) via multi-client fallback:
+     *   1) ANDROID_VR 1.65.10 (+ visitorData) -> progressive itag=18 or adaptive avc1 MP4
+     *   2) IOS 20.10.4 -> adaptive avc1 MP4 fallback if ANDROID_VR is gated
+     * Note: Always keep 3rd-party Cloud OAuth Bearer cleared on InnerTube /player
+     * because Google rejects 3rd-party Cloud Client IDs on InnerTube with HTTP 401. */
     if (sdk->version >= 3 && sdk->play_mp4_https) {
+        if (sdk->version >= 4 && sdk->set_auth_bearer) sdk->set_auth_bearer("");
+        yt_ensure_visitor_data(sdk);
         char *pbuf = (char *)sdk->kmalloc(262144);
-        if (pbuf) {
-            char body[512];
-            yt_strncpy(body, "{\"context\":{\"client\":{\"clientName\":\"ANDROID_VR\",\"clientVersion\":\"1.60.19\",\"deviceMake\":\"Oculus\",\"deviceModel\":\"Quest 3\",\"osName\":\"Android\",\"osVersion\":\"12L\",\"androidSdkVersion\":32,\"hl\":\"en\",\"gl\":\"US\"}},\"videoId\":\"", sizeof(body));
-            yt_strcat(body, v->vid_id, sizeof(body));
-            yt_strcat(body, "\",\"contentCheckOk\":true,\"racyCheckOk\":true}", sizeof(body));
+        char *url  = (char *)sdk->kmalloc(4096);
+        if (pbuf && url) {
+            int got_url = 0;
+            int last_st = 0;
+            char last_pstat[32] = "", last_preason[48] = "";
 
-            if (sdk->version >= 4 && sdk->set_auth_bearer) {
-                sdk->set_auth_bearer((app->signed_in && s_oauth_access_token[0]) ? s_oauth_access_token : "");
-            }
-
-            int st = 0;
-            int n = sdk->https_post("www.youtube.com", "/youtubei/v1/player",
-                                    body, yt_strlen(body), pbuf, 262143, &st);
-
-            /* If access_token expired (401) or LOGIN_REQUIRED, refresh lazily & retry once */
-            int need_refresh = (st == 401 || n <= 64);
-            if (!need_refresh && n > 64) {
-                pbuf[n] = '\0';
-                if (yt_strstr(pbuf, "LOGIN_REQUIRED")) need_refresh = 1;
-            }
-            if (need_refresh && app->signed_in && s_oauth_refresh_token[0]) {
-                sdk->fill_rrect_aa(80, py + ph + 62, sw - 160, 40, 10, YT_RGB(24, 24, 34), YT_RGB(20, 20, 28));
-                sdk->draw_text_styled(84, py + ph + 66, "Refreshing YouTube Sign-In token...", YT_RGB(120, 220, 255), 1, TVOS_FONT_ITALIC, 0);
-                sdk->flip();
-                if (sdk->version >= 4 && sdk->set_auth_bearer) sdk->set_auth_bearer("");
-                if (yt_refresh_access_token(sdk)) {
-                    if (sdk->version >= 4 && sdk->set_auth_bearer) sdk->set_auth_bearer(s_oauth_access_token);
-                    st = 0;
-                    n = sdk->https_post("www.youtube.com", "/youtubei/v1/player",
-                                        body, yt_strlen(body), pbuf, 262143, &st);
+            for (int attempt = 0; attempt < 2 && !got_url; attempt++) {
+                char body[512];
+                if (attempt == 0) {
+                    yt_strncpy(body, "{\"context\":{\"client\":{\"clientName\":\"ANDROID_VR\",\"clientVersion\":\"1.65.10\",\"deviceMake\":\"Oculus\",\"deviceModel\":\"Quest 3\",\"osName\":\"Android\",\"osVersion\":\"12L\",\"androidSdkVersion\":32,\"hl\":\"en\",\"gl\":\"US\"", sizeof(body));
+                    if (s_visitor_data[0]) {
+                        yt_strcat(body, ",\"visitorData\":\"", sizeof(body));
+                        yt_strcat(body, s_visitor_data, sizeof(body));
+                        yt_strcat(body, "\"", sizeof(body));
+                    }
+                    yt_strcat(body, "}},\"videoId\":\"", sizeof(body));
+                } else {
+                    sdk->fill_rrect_aa(80, py + ph + 62, sw - 160, 40, 10, YT_RGB(24, 24, 34), YT_RGB(20, 20, 28));
+                    sdk->draw_text_styled(84, py + ph + 66, "Trying iOS H.264 stream fallback...", YT_RGB(120, 220, 255), 1, TVOS_FONT_ITALIC, 0);
+                    sdk->flip();
+                    yt_strncpy(body, "{\"context\":{\"client\":{\"clientName\":\"IOS\",\"clientVersion\":\"20.10.4\",\"deviceMake\":\"Apple\",\"deviceModel\":\"iPhone16,2\",\"osName\":\"iPhone\",\"osVersion\":\"18.3.2.22D82\",\"hl\":\"en\",\"gl\":\"US\"}},\"videoId\":\"", sizeof(body));
                 }
-            }
-            /* Always clear global bearer immediately after player API call */
-            if (sdk->version >= 4 && sdk->set_auth_bearer) sdk->set_auth_bearer("");
+                yt_strcat(body, v->vid_id, sizeof(body));
+                yt_strcat(body, "\",\"contentCheckOk\":true,\"racyCheckOk\":true}", sizeof(body));
 
-            if (n <= 64) {
-                char code_s[8];
-                code_s[0] = (char)('0' + ((st / 100) % 10));
-                code_s[1] = (char)('0' + ((st / 10) % 10));
-                code_s[2] = (char)('0' + (st % 10));
-                code_s[3] = '\0';
-                yt_strncpy(diag, "Player API HTTP ", sizeof(diag));
-                yt_strcat(diag, code_s, sizeof(diag));
-                yt_strcat(diag, " (no data) - press Esc", sizeof(diag));
-            } else {
+                int st = 0;
+                int n = sdk->https_post("www.youtube.com", "/youtubei/v1/player",
+                                        body, yt_strlen(body), pbuf, 262143, &st);
+                last_st = st;
+                if (n <= 64) continue;
                 pbuf[n] = '\0';
+
                 const char *src_sec = yt_strstr(pbuf, "\"formats\"");
-                char *url = (char *)sdk->kmalloc(4096);
-                int got_url = 0;
-                if (url && src_sec) {
+                if (src_sec) {
                     const char *af = yt_strstr(src_sec, "\"adaptiveFormats\"");
                     const char *u_pos = yt_strstr(src_sec, "\"url\"");
                     if (u_pos && (!af || u_pos < af)) {
                         if (json_extract_after(src_sec, "\"url\"", url, 4096)) got_url = 1;
                     }
                 }
-                if (url && !got_url) {
+                if (!got_url) {
                     const char *af = yt_strstr(pbuf, "\"adaptiveFormats\"");
                     while (af) {
                         const char *u_pos = yt_strstr(af, "\"url\"");
@@ -814,54 +802,60 @@ static void yt_watch_modal(const yt_app_t *app, const yt_video_t *v)
                     }
                 }
                 if (!got_url) {
-                    char pstat[32] = "", preason[40] = "", code_s[8];
-                    code_s[0] = (char)('0' + ((st / 100) % 10));
-                    code_s[1] = (char)('0' + ((st / 10) % 10));
-                    code_s[2] = (char)('0' + (st % 10));
-                    code_s[3] = '\0';
                     const char *ps = yt_strstr(pbuf, "\"playabilityStatus\"");
                     if (ps) {
-                        json_extract_after(ps, "\"status\"", pstat, sizeof(pstat));
-                        json_extract_after(ps, "\"reason\"", preason, sizeof(preason));
+                        json_extract_after(ps, "\"status\"", last_pstat, sizeof(last_pstat));
+                        json_extract_after(ps, "\"reason\"", last_preason, sizeof(last_preason));
+                    } else {
+                        json_extract_after(pbuf, "\"message\"", last_preason, sizeof(last_preason));
                     }
-                    yt_strncpy(diag, "HTTP ", sizeof(diag));
-                    yt_strcat(diag, code_s, sizeof(diag));
-                    yt_strcat(diag, " | ", sizeof(diag));
-                    yt_strcat(diag, pstat[0] ? pstat : "NO_URL", sizeof(diag));
-                    if (preason[0]) {
-                        yt_strcat(diag, ": ", sizeof(diag));
-                        yt_strcat(diag, preason, sizeof(diag));
-                    }
-                    yt_strcat(diag, " - Esc", sizeof(diag));
-                } else if (url) {
-                    yt_unescape_url(url);
-                    const char *hs = yt_strstr(url, "https://");
-                    if (hs) {
-                        hs += 8;
-                        const char *sl = yt_strstr(hs, "/");
-                        if (sl) {
-                            char shost[128];
-                            int hlen = (int)(sl - hs);
-                            if (hlen > 0 && hlen < 127) {
-                                for (int i = 0; i < hlen; i++) shost[i] = hs[i];
-                                shost[hlen] = '\0';
-                                int prc = sdk->play_mp4_https(shost, sl, v->title);
-                                sdk->kfree(url);
-                                sdk->kfree(pbuf);
-                                if (prc == 0) return;
-                                if (prc == -3) yt_strncpy(diag, "Stream Range GET failed (403/TLS) - press Esc", sizeof(diag));
-                                else if (prc == -10) yt_strncpy(diag, "MP4 demux failed (moov/format) - press Esc", sizeof(diag));
-                                else if (prc == -11) yt_strncpy(diag, "No H.264 track in MP4 - press Esc", sizeof(diag));
-                                else yt_strncpy(diag, "H.264 decoder init/playback error - press Esc", sizeof(diag));
-                                goto fallback_preview;
-                            }
+                }
+            }
+
+            if (!got_url) {
+                char code_s[8];
+                int cs = (last_st < 0) ? 0 : last_st;
+                code_s[0] = (char)('0' + ((cs / 100) % 10));
+                code_s[1] = (char)('0' + ((cs / 10) % 10));
+                code_s[2] = (char)('0' + (cs % 10));
+                code_s[3] = '\0';
+                yt_strncpy(diag, "HTTP ", sizeof(diag));
+                yt_strcat(diag, code_s, sizeof(diag));
+                yt_strcat(diag, " | ", sizeof(diag));
+                yt_strcat(diag, last_pstat[0] ? last_pstat : "NO_URL", sizeof(diag));
+                if (last_preason[0]) {
+                    yt_strcat(diag, ": ", sizeof(diag));
+                    yt_strcat(diag, last_preason, sizeof(diag));
+                }
+                yt_strcat(diag, " - Esc", sizeof(diag));
+            } else {
+                yt_unescape_url(url);
+                const char *hs = yt_strstr(url, "https://");
+                if (hs) {
+                    hs += 8;
+                    const char *sl = yt_strstr(hs, "/");
+                    if (sl) {
+                        char shost[128];
+                        int hlen = (int)(sl - hs);
+                        if (hlen > 0 && hlen < 127) {
+                            for (int i = 0; i < hlen; i++) shost[i] = hs[i];
+                            shost[hlen] = '\0';
+                            int prc = sdk->play_mp4_https(shost, sl, v->title);
+                            sdk->kfree(url);
+                            sdk->kfree(pbuf);
+                            if (prc == 0) return;
+                            if (prc == -3) yt_strncpy(diag, "Stream Range GET failed (403/TLS) - press Esc", sizeof(diag));
+                            else if (prc == -10) yt_strncpy(diag, "MP4 demux failed (moov/format) - press Esc", sizeof(diag));
+                            else if (prc == -11) yt_strncpy(diag, "No H.264 track in MP4 - press Esc", sizeof(diag));
+                            else yt_strncpy(diag, "H.264 decoder init/playback error - press Esc", sizeof(diag));
+                            goto fallback_preview;
                         }
                     }
                 }
-                if (url) sdk->kfree(url);
             }
-            sdk->kfree(pbuf);
         }
+        if (url) sdk->kfree(url);
+        if (pbuf) sdk->kfree(pbuf);
     }
 
 fallback_preview:

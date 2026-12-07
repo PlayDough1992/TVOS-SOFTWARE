@@ -1,7 +1,7 @@
 name=tv-youtube
 display_name=YouTube
-version=1.3.4
+version=1.3.5
 creator=PlayDough1992
 binary=youtube.pda
 category=Streaming
-description=YouTube TV: OAuth Bearer on player + auto-refresh token, instant startup
+description=YouTube TV: ANDROID_VR 1.65 + iOS 20.10 H.264 MP4 fallback & instant startup
