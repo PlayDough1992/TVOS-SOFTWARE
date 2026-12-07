@@ -739,11 +739,10 @@ static void yt_watch_modal(const yt_app_t *app, const yt_video_t *v)
     char diag[96];
     yt_strncpy(diag, "Stream unavailable - press Esc / Back to return", sizeof(diag));
 
-    /* Resolve direct progressive MP4 (or adaptive H.264 fallback) via ANDROID_VR
-     * IMPORTANT: Clear 3rd-party OAuth Bearer header for ANDROID_VR (Google returns
-     * HTTP 401 Unauthorized if a 3rd-party TV OAuth Bearer token is sent to ANDROID_VR). */
+    /* Resolve direct progressive MP4 (or adaptive H.264 fallback) via ANDROID_VR.
+     * Attach OAuth Bearer token ONLY for /youtubei/v1/player (never for feeds!),
+     * and auto-refresh the 1-hour access token on 401 or LOGIN_REQUIRED. */
     if (sdk->version >= 3 && sdk->play_mp4_https) {
-        if (sdk->version >= 4 && sdk->set_auth_bearer) sdk->set_auth_bearer("");
         char *pbuf = (char *)sdk->kmalloc(262144);
         if (pbuf) {
             char body[512];
@@ -751,11 +750,44 @@ static void yt_watch_modal(const yt_app_t *app, const yt_video_t *v)
             yt_strcat(body, v->vid_id, sizeof(body));
             yt_strcat(body, "\",\"contentCheckOk\":true,\"racyCheckOk\":true}", sizeof(body));
 
+            if (sdk->version >= 4 && sdk->set_auth_bearer) {
+                sdk->set_auth_bearer((app->signed_in && s_oauth_access_token[0]) ? s_oauth_access_token : "");
+            }
+
             int st = 0;
             int n = sdk->https_post("www.youtube.com", "/youtubei/v1/player",
                                     body, yt_strlen(body), pbuf, 262143, &st);
+
+            /* If access_token expired (401) or LOGIN_REQUIRED, refresh lazily & retry once */
+            int need_refresh = (st == 401 || n <= 64);
+            if (!need_refresh && n > 64) {
+                pbuf[n] = '\0';
+                if (yt_strstr(pbuf, "LOGIN_REQUIRED")) need_refresh = 1;
+            }
+            if (need_refresh && app->signed_in && s_oauth_refresh_token[0]) {
+                sdk->fill_rrect_aa(80, py + ph + 62, sw - 160, 40, 10, YT_RGB(24, 24, 34), YT_RGB(20, 20, 28));
+                sdk->draw_text_styled(84, py + ph + 66, "Refreshing YouTube Sign-In token...", YT_RGB(120, 220, 255), 1, TVOS_FONT_ITALIC, 0);
+                sdk->flip();
+                if (sdk->version >= 4 && sdk->set_auth_bearer) sdk->set_auth_bearer("");
+                if (yt_refresh_access_token(sdk)) {
+                    if (sdk->version >= 4 && sdk->set_auth_bearer) sdk->set_auth_bearer(s_oauth_access_token);
+                    st = 0;
+                    n = sdk->https_post("www.youtube.com", "/youtubei/v1/player",
+                                        body, yt_strlen(body), pbuf, 262143, &st);
+                }
+            }
+            /* Always clear global bearer immediately after player API call */
+            if (sdk->version >= 4 && sdk->set_auth_bearer) sdk->set_auth_bearer("");
+
             if (n <= 64) {
-                yt_strncpy(diag, "Player API returned no data - press Esc to return", sizeof(diag));
+                char code_s[8];
+                code_s[0] = (char)('0' + ((st / 100) % 10));
+                code_s[1] = (char)('0' + ((st / 10) % 10));
+                code_s[2] = (char)('0' + (st % 10));
+                code_s[3] = '\0';
+                yt_strncpy(diag, "Player API HTTP ", sizeof(diag));
+                yt_strcat(diag, code_s, sizeof(diag));
+                yt_strcat(diag, " (no data) - press Esc", sizeof(diag));
             } else {
                 pbuf[n] = '\0';
                 const char *src_sec = yt_strstr(pbuf, "\"formats\"");
@@ -782,19 +814,25 @@ static void yt_watch_modal(const yt_app_t *app, const yt_video_t *v)
                     }
                 }
                 if (!got_url) {
-                    char pstat[32] = "", preason[48] = "";
+                    char pstat[32] = "", preason[40] = "", code_s[8];
+                    code_s[0] = (char)('0' + ((st / 100) % 10));
+                    code_s[1] = (char)('0' + ((st / 10) % 10));
+                    code_s[2] = (char)('0' + (st % 10));
+                    code_s[3] = '\0';
                     const char *ps = yt_strstr(pbuf, "\"playabilityStatus\"");
                     if (ps) {
                         json_extract_after(ps, "\"status\"", pstat, sizeof(pstat));
                         json_extract_after(ps, "\"reason\"", preason, sizeof(preason));
                     }
-                    yt_strncpy(diag, "No MP4 URL (", sizeof(diag));
-                    yt_strcat(diag, pstat[0] ? pstat : "ERR", sizeof(diag));
+                    yt_strncpy(diag, "HTTP ", sizeof(diag));
+                    yt_strcat(diag, code_s, sizeof(diag));
+                    yt_strcat(diag, " | ", sizeof(diag));
+                    yt_strcat(diag, pstat[0] ? pstat : "NO_URL", sizeof(diag));
                     if (preason[0]) {
                         yt_strcat(diag, ": ", sizeof(diag));
                         yt_strcat(diag, preason, sizeof(diag));
                     }
-                    yt_strcat(diag, ") - Esc", sizeof(diag));
+                    yt_strcat(diag, " - Esc", sizeof(diag));
                 } else if (url) {
                     yt_unescape_url(url);
                     const char *hs = yt_strstr(url, "https://");
