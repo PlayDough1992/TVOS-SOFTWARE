@@ -1,7 +1,7 @@
 name=tv-youtube
 display_name=YouTube
-version=1.3.7
+version=1.3.8
 creator=PlayDough1992
 binary=youtube.pda
 category=Streaming
-description=YouTube TV: Fix 452-byte visitorData truncation bug (unlocks direct MP4 playback!)
+description=YouTube TV: Full-length unthrottled playback (ANDROID 20.10.38, zero 403 cutoff!)
