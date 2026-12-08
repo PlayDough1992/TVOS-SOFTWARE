@@ -693,8 +693,8 @@ static void yt_oauth_signin_modal(yt_app_t *app)
     }
 }
 
-/* Cached YouTube visitorData token for ANDROID_VR player calls */
-static char s_visitor_data[64] = "";
+/* Cached YouTube visitorData token for ANDROID_VR player calls (~452+ bytes!) */
+static char s_visitor_data[1024] = "";
 
 static void yt_ensure_visitor_data(const tvos_sdk_t *sdk)
 {
@@ -709,7 +709,9 @@ static void yt_ensure_visitor_data(const tvos_sdk_t *sdk)
         if (p) {
             p++;
             int i = 0;
-            while (p[i] && p[i] != '"' && i < 63) { s_visitor_data[i] = p[i]; i++; }
+            while (p[i] && p[i] != '"' && i < (int)sizeof(s_visitor_data) - 1) {
+                s_visitor_data[i] = p[i]; i++;
+            }
             s_visitor_data[i] = '\0';
         }
     }
@@ -744,11 +746,18 @@ static void yt_watch_modal(const yt_app_t *app, const yt_video_t *v)
      * for 3rd-party Cloud Client IDs on InnerTube). */
     if (sdk->version >= 3 && sdk->play_mp4_https) {
         if (sdk->version >= 4 && sdk->set_auth_bearer) sdk->set_auth_bearer("");
+        yt_ensure_visitor_data(sdk);
         char *pbuf = (char *)sdk->kmalloc(262144);
         char *url  = (char *)sdk->kmalloc(4096);
         if (pbuf && url) {
-            char body[512];
-            yt_strncpy(body, "{\"context\":{\"client\":{\"clientName\":\"ANDROID_VR\",\"clientVersion\":\"1.65.10\",\"deviceMake\":\"Oculus\",\"deviceModel\":\"Quest 3\",\"osName\":\"Android\",\"osVersion\":\"12L\",\"androidSdkVersion\":32,\"hl\":\"en\",\"gl\":\"US\"}},\"videoId\":\"", sizeof(body));
+            char body[1536];
+            yt_strncpy(body, "{\"context\":{\"client\":{\"clientName\":\"ANDROID_VR\",\"clientVersion\":\"1.65.10\",\"deviceMake\":\"Oculus\",\"deviceModel\":\"Quest 3\",\"osName\":\"Android\",\"osVersion\":\"12L\",\"androidSdkVersion\":32,\"hl\":\"en\",\"gl\":\"US\"", sizeof(body));
+            if (s_visitor_data[0]) {
+                yt_strcat(body, ",\"visitorData\":\"", sizeof(body));
+                yt_strcat(body, s_visitor_data, sizeof(body));
+                yt_strcat(body, "\"", sizeof(body));
+            }
+            yt_strcat(body, "}},\"videoId\":\"", sizeof(body));
             yt_strcat(body, v->vid_id, sizeof(body));
             yt_strcat(body, "\",\"contentCheckOk\":true,\"racyCheckOk\":true}", sizeof(body));
 
