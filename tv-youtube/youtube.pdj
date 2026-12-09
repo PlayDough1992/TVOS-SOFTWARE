@@ -1,7 +1,7 @@
 name=tv-youtube
 display_name=YouTube
-version=1.3.8
+version=1.3.9
 creator=PlayDough1992
 binary=youtube.pda
 category=Streaming
-description=YouTube TV: Full-length unthrottled playback (ANDROID 20.10.38, zero 403 cutoff!)
+description=YouTube TV: Pass visitorData to ANDROID 20.10.38 (fixes mobile/tethered 403 fallback!)

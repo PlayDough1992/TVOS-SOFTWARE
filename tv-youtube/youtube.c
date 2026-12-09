@@ -764,14 +764,20 @@ static void yt_watch_modal(const yt_app_t *app, const yt_video_t *v)
             last_pstat[0] = '\0';
             last_preason[0] = '\0';
 
+            yt_ensure_visitor_data(sdk);
             for (int attempt = 0; attempt < 2 && !got_url; attempt++) {
                 char body[1536];
                 if (attempt == 0) {
-                    yt_strncpy(body, "{\"context\":{\"client\":{\"clientName\":\"ANDROID\",\"clientVersion\":\"20.10.38\",\"osName\":\"Android\",\"osVersion\":\"14\",\"androidSdkVersion\":34,\"hl\":\"en\",\"gl\":\"US\"}},\"videoId\":\"", sizeof(body));
+                    yt_strncpy(body, "{\"context\":{\"client\":{\"clientName\":\"ANDROID\",\"clientVersion\":\"20.10.38\",\"osName\":\"Android\",\"osVersion\":\"14\",\"androidSdkVersion\":34,\"hl\":\"en\",\"gl\":\"US\"", sizeof(body));
+                    if (s_visitor_data[0]) {
+                        yt_strcat(body, ",\"visitorData\":\"", sizeof(body));
+                        yt_strcat(body, s_visitor_data, sizeof(body));
+                        yt_strcat(body, "\"", sizeof(body));
+                    }
+                    yt_strcat(body, "}},\"videoId\":\"", sizeof(body));
                     yt_strcat(body, v->vid_id, sizeof(body));
                     yt_strcat(body, "\",\"contentCheckOk\":true,\"racyCheckOk\":true}", sizeof(body));
                 } else {
-                    yt_ensure_visitor_data(sdk);
                     yt_strncpy(body, "{\"context\":{\"client\":{\"clientName\":\"ANDROID_VR\",\"clientVersion\":\"1.65.10\",\"deviceMake\":\"Oculus\",\"deviceModel\":\"Quest 3\",\"osName\":\"Android\",\"osVersion\":\"12L\",\"androidSdkVersion\":32,\"hl\":\"en\",\"gl\":\"US\"", sizeof(body));
                     if (s_visitor_data[0]) {
                         yt_strcat(body, ",\"visitorData\":\"", sizeof(body));
